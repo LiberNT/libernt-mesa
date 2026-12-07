@@ -55,12 +55,21 @@
 #include <dwmframe.h>
 #include <drivers/directx/softgpu_2d_shared.h>
 
-#ifndef GALLIUM_LLVMPIPE
-#error "mesa_gallium WGL requires GALLIUM_LLVMPIPE"
+#if !defined(GALLIUM_LLVMPIPE) && !defined(GALLIUM_SOFTPIPE)
+#error "mesa_gallium WGL requires GALLIUM_LLVMPIPE or GALLIUM_SOFTPIPE"
 #endif
+
+#ifdef GALLIUM_SOFTPIPE
+#include "softpipe/sp_texture.h"
+#include "softpipe/sp_screen.h"
+#include "softpipe/sp_public.h"
+#endif
+
+#ifdef GALLIUM_LLVMPIPE
 #include "llvmpipe/lp_texture.h"
 #include "llvmpipe/lp_screen.h"
 #include "llvmpipe/lp_public.h"
+#endif
 
 #ifdef GALLIUM_D3D12
 #include "d3d12/wgl/d3d12_wgl_public.h"
@@ -105,7 +114,7 @@ static bool use_crocus = false;
 static const char *created_driver_name = NULL;
 
 static bool wgl_can_compose(void);
-#if defined(GALLIUM_LLVMPIPE)
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
 static bool wgl_softgpu_kmt_ready(void);
 static LUID wgl_softgpu_get_luid(void);
 #endif
@@ -256,6 +265,11 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
          use_crocus = true;
    }
 #endif
+#ifdef GALLIUM_SOFTPIPE
+   if (strcmp(driver, "softpipe") == 0) {
+      screen = softpipe_create_screen(winsys);
+   }
+#endif
 
    return screen;
 }
@@ -289,6 +303,9 @@ wgl_screen_create(HDC hDC)
 #endif
 #if defined(GALLIUM_LLVMPIPE)
       "llvmpipe",
+#endif
+#if defined(GALLIUM_SOFTPIPE)
+      "softpipe",
 #endif
    };
 
@@ -391,6 +408,12 @@ wgl_present(struct pipe_screen *screen,
       return;
    }
 #endif
+
+#ifdef GALLIUM_SOFTPIPE
+   winsys = softpipe_screen(screen)->winsys,
+   dt = softpipe_resource(res)->dt,
+   gdi_sw_display(winsys, dt, hDC);
+#endif
 }
 
 
@@ -401,8 +424,12 @@ wgl_get_adapter_luid(struct pipe_screen* screen,
    LUID* adapter_luid)
 {
    (void)screen;
-#if defined(GALLIUM_LLVMPIPE)
-   if (use_llvmpipe && wgl_softgpu_kmt_ready()) {
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+   if (
+#ifdef GALLIUM_LLVMPIPE
+       use_llvmpipe &&
+#endif
+       wgl_softgpu_kmt_ready()) {
       *adapter_luid = wgl_softgpu_get_luid();
       return true;
    }
@@ -630,7 +657,7 @@ wgl_compose(struct pipe_screen *screen,
 }
 #endif
 
-#if defined(GALLIUM_LLVMPIPE)
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
 struct wgl_softgpu_kmt_state
 {
    bool checked;
@@ -891,8 +918,15 @@ wgl_shared_texture_create(struct pipe_screen *screen,
       return resource;
    }
 #endif
-#if defined(GALLIUM_LLVMPIPE)
-   if (use_llvmpipe) {
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+   if (
+#ifdef GALLIUM_LLVMPIPE
+       use_llvmpipe ||
+#endif
+#ifdef GALLIUM_SOFTPIPE
+       strcmp(created_driver_name ? created_driver_name : "", "softpipe") == 0 ||
+#endif
+       false) {
       resource = wgl_softgpu_create_shared_texture(screen, templ, scanout, &global_share);
       *share = (HANDLE)(uintptr_t)global_share;
       return resource;
@@ -924,7 +958,7 @@ wgl_signal_completion(struct pipe_screen *screen,
       return complete;
    }
 #endif
-#if defined(GALLIUM_LLVMPIPE)
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
    context->flush(context, &fence, PIPE_FLUSH_END_OF_FRAME);
    if (fence) {
       if (screen && screen->fence_finish)
@@ -980,6 +1014,10 @@ wgl_can_compose(void)
 #endif
 #ifdef GALLIUM_LLVMPIPE
    if (use_llvmpipe)
+      return wgl_softgpu_kmt_ready();
+#endif
+#ifdef GALLIUM_SOFTPIPE
+   if (created_driver_name && strcmp(created_driver_name, "softpipe") == 0)
       return wgl_softgpu_kmt_ready();
 #endif
    return false;
