@@ -664,6 +664,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 
    Device *pDevice = CastDevice(pCreateData->hDrvDevice);
    memset(pDevice, 0, sizeof *pDevice);
+   pDevice->sample_mask = ~0u;
 
    pDevice->hRTCoreLayer = pCreateData->hRTCoreLayer;
    pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
@@ -1058,11 +1059,13 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    }
    if (pDevice->default_rasterizer_state)
       pipe->delete_rasterizer_state(pipe, pDevice->default_rasterizer_state);
-   for (unsigned i = 0; i < 2; ++i) {
-      for (unsigned j = 0; j <= PIPE_MAX_CLIP_PLANES; ++j) {
-         if (pDevice->default_rasterizer_variants[i][j])
-            pipe->delete_rasterizer_state(pipe,
-                                          pDevice->default_rasterizer_variants[i][j]);
+   for (unsigned m = 0; m < 2; ++m) {
+      for (unsigned i = 0; i < 2; ++i) {
+         for (unsigned j = 0; j <= PIPE_MAX_CLIP_PLANES; ++j) {
+            if (pDevice->default_rasterizer_variants[m][i][j])
+               pipe->delete_rasterizer_state(pipe,
+                                             pDevice->default_rasterizer_variants[m][i][j]);
+         }
       }
    }
    if (pDevice->default_sampler_state)

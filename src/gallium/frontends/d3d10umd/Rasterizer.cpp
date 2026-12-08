@@ -264,7 +264,7 @@ CreateRasterizerState(
    state.offset_point = state.offset_line = state.offset_tri =
       pRasterizerDesc->DepthBias != 0 ||
       pRasterizerDesc->SlopeScaledDepthBias != 0.0f;
-   state.multisample = 1;
+   state.multisample = 0;
    state.half_pixel_center = 1;
    state.bottom_edge_rule = 0;
    state.clip_halfz = 1;
@@ -308,10 +308,12 @@ DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,                     // IN
    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
 
    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
-   for (unsigned i = 0; i < 2; ++i) {
-      for (unsigned j = 0; j <= PIPE_MAX_CLIP_PLANES; ++j) {
-         if (pRasterizerState->variants[i][j])
-            pipe->delete_rasterizer_state(pipe, pRasterizerState->variants[i][j]);
+   for (unsigned m = 0; m < 2; ++m) {
+      for (unsigned i = 0; i < 2; ++i) {
+         for (unsigned j = 0; j <= PIPE_MAX_CLIP_PLANES; ++j) {
+            if (pRasterizerState->variants[m][i][j])
+               pipe->delete_rasterizer_state(pipe, pRasterizerState->variants[m][i][j]);
+         }
       }
    }
 }
@@ -349,7 +351,6 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
          default_state.fill_back = PIPE_POLYGON_MODE_FILL;
          default_state.half_pixel_center = 1;
          default_state.scissor = 1;
-         default_state.multisample = 1;
          default_state.clip_halfz = 1;
          default_state.depth_clip_near = 1;
          default_state.depth_clip_far = 1;

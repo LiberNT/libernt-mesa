@@ -906,6 +906,7 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    pipe->set_blend_color(pipe, &color);
 
    pipe->set_sample_mask(pipe, SampleMask);
+   pDevice->sample_mask = SampleMask;
 }
 
 

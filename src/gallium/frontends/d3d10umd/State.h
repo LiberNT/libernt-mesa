@@ -108,10 +108,11 @@ struct Device
    void *default_blend_state;
    void *default_depth_stencil_state;
    void *default_rasterizer_state;
-   void *default_rasterizer_variants[2][PIPE_MAX_CLIP_PLANES + 1];
+   void *default_rasterizer_variants[2][2][PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state default_rasterizer_desc;
    struct RasterizerState *bound_rasterizer;
    void *bound_rasterizer_handle;
+   UINT sample_mask;
 
    /* Rendering stays inside each viewport's truncated extent; the user
     * scissor rectangles narrow it further when the rasterizer enables them. */
@@ -367,7 +368,7 @@ CastPipeDepthStencilState(D3D10DDI_HDEPTHSTENCILSTATE hDepthStencilState)
 struct RasterizerState
 {
    void *handle;
-   void *variants[2][PIPE_MAX_CLIP_PLANES + 1];
+   void *variants[2][2][PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state state;
    bool user_scissor;
 };

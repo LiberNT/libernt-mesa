@@ -42,6 +42,7 @@
 #include "tgsi/tgsi_scan.h"
 #include "util/u_draw.h"
 #include "util/u_prim.h"
+#include "util/u_framebuffer.h"
 #include "util/u_memory.h"
 
 static unsigned
@@ -162,7 +163,7 @@ ResolveRasterizerVariant(Device *pDevice)
    bool discard = false;
    unsigned clips = 0;
    void *handle;
-   void *(*variants)[PIPE_MAX_CLIP_PLANES + 1];
+   void *(*variants)[2][PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state state;
 
    if (last && (last->state.tokens || last->is_nir)) {
@@ -181,14 +182,20 @@ ResolveRasterizerVariant(Device *pDevice)
       state = pDevice->default_rasterizer_desc;
    }
 
-   if (discard || clips) {
-      if (!variants[discard][clips]) {
+   /* Triangles rasterize per sample on a multisampled target, and the sample
+    * mask applies to the single sample of any other target. */
+   const bool multisample = util_framebuffer_get_num_samples(&pDevice->fb) > 1 ||
+                            !(pDevice->sample_mask & 1);
+
+   if (multisample || discard || clips) {
+      if (!variants[multisample][discard][clips]) {
+         state.multisample = multisample;
          state.rasterizer_discard = discard;
          state.clip_plane_enable = (1u << clips) - 1;
-         variants[discard][clips] = pipe->create_rasterizer_state(pipe, &state);
+         variants[multisample][discard][clips] = pipe->create_rasterizer_state(pipe, &state);
       }
-      if (variants[discard][clips])
-         handle = variants[discard][clips];
+      if (variants[multisample][discard][clips])
+         handle = variants[multisample][discard][clips];
    }
 
    if (handle && handle != pDevice->bound_rasterizer_handle) {
