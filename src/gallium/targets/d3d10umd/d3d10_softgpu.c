@@ -831,6 +831,34 @@ softgpu_create_user_resource(struct softgpu_d3d_winsys *ws,
    return resource;
 }
 
+static bool
+softgpu_resource_too_large(const struct pipe_resource *templ)
+{
+   const uint64_t mb = 1024ull * 1024ull;
+   MEMORYSTATUSEX status;
+   uint64_t bytes, limit;
+
+   bytes = (uint64_t)util_format_get_nblocksx(templ->format, templ->width0) *
+           util_format_get_nblocksy(templ->format, templ->height0) *
+           templ->depth0 * MAX2(templ->array_size, 1) *
+           MAX2(templ->nr_samples, 1) * util_format_get_blocksize(templ->format);
+   if (templ->last_level)
+      bytes += bytes / 3;
+   if (bytes <= D3D11_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_A_TERM * mb)
+      return false;
+
+   /* The software adapter's video memory is system memory: resources above
+    * max(128 MB, 1/4 of it), clamped to 2048 MB, may fail with E_OUTOFMEMORY. */
+   memset(&status, 0, sizeof(status));
+   status.dwLength = sizeof(status);
+   if (!GlobalMemoryStatusEx(&status))
+      return false;
+   limit = (uint64_t)(status.ullTotalPhys * D3D11_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_B_TERM);
+   limit = MAX2(limit, D3D11_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_A_TERM * mb);
+   limit = MIN2(limit, D3D11_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_C_TERM * mb);
+   return bytes > limit;
+}
+
 struct pipe_resource *
 d3d10_create_resource(struct pipe_screen *screen,
                       const struct pipe_resource *templ,
@@ -845,6 +873,8 @@ d3d10_create_resource(struct pipe_screen *screen,
    if (allocation)
       *allocation = 0;
    if (!screen || !templ || !desc)
+      return NULL;
+   if (softgpu_resource_too_large(templ))
       return NULL;
 
    needs_kmt = desc->Primary ||
