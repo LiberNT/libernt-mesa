@@ -229,7 +229,9 @@ sgd12_check_format_support(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *ca
       supported = true;
       *caps |= D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
    }
-   if (FormatTranslateSupported(screen, format, false, PIPE_TEXTURE_2D, 0, PIPE_BIND_SHADER_IMAGE) != PIPE_FORMAT_NONE) {
+   /* The extended-range display format never has typed unordered access. */
+   if (format != DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM &&
+       FormatTranslateSupported(screen, format, false, PIPE_TEXTURE_2D, 0, PIPE_BIND_SHADER_IMAGE) != PIPE_FORMAT_NONE) {
       supported = true;
       *caps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
    }

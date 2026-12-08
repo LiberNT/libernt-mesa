@@ -583,12 +583,13 @@ sgd12_create_descriptor_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_D
                              D3D12DDI_HDESCRIPTORHEAP heap_handle)
 {
    (void)handle;
-   if (!args || !args->NumDescriptors)
+   if (!args)
       return E_INVALIDARG;
    struct sgd12_descriptor_heap *heap = new (heap_handle.pDrvPrivate) sgd12_descriptor_heap();
    heap->type = args->Type;
    heap->count = args->NumDescriptors;
-   heap->memory = static_cast<uint8_t *>(VirtualAlloc(NULL, (SIZE_T)args->NumDescriptors * SGD12_DESCRIPTOR_SIZE,
+   /* An empty heap still has a heap start of its own. */
+   heap->memory = static_cast<uint8_t *>(VirtualAlloc(NULL, (SIZE_T)MAX2(args->NumDescriptors, 1u) * SGD12_DESCRIPTOR_SIZE,
                                                       MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
    return heap->memory ? S_OK : E_OUTOFMEMORY;
 }
