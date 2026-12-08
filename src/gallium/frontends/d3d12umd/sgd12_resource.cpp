@@ -60,10 +60,13 @@ sgd12_resource_template(const D3D12DDIARG_CREATERESOURCE_0109 *args, struct pipe
       return true;
    }
 
-   templ->format = FormatTranslate(args->Format, sgd12_depth_resource(args->Flags));
+   /* A YUY2 pixel pair is stored, and viewed, as one R8G8B8A8 texel. */
+   const bool yuy2 = args->Format == DXGI_FORMAT_YUY2;
+   templ->format = yuy2 ? PIPE_FORMAT_R8G8B8A8_UNORM : FormatTranslate(args->Format, sgd12_depth_resource(args->Flags));
    if (templ->format == PIPE_FORMAT_NONE || !args->Width || args->Width > UINT32_MAX || !args->MipLevels)
       return false;
-   templ->width0 = (unsigned)args->Width;
+   /* TODO: copies of a YUY2 resource address it in pixels rather than in stored texels */
+   templ->width0 = yuy2 ? (unsigned)((args->Width + 1) / 2) : (unsigned)args->Width;
    templ->height0 = args->ResourceType == D3D12DDI_RT_TEXTURE1D ? 1 : MAX2(args->Height, 1u);
    templ->depth0 = args->ResourceType == D3D12DDI_RT_TEXTURE3D ? MAX2(args->DepthOrArraySize, (UINT16)1) : 1;
    templ->array_size = args->ResourceType == D3D12DDI_RT_TEXTURE3D ? 1 : MAX2(args->DepthOrArraySize, (UINT16)1);
