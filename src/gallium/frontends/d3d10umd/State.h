@@ -112,6 +112,14 @@ struct Device
    struct pipe_rasterizer_state default_rasterizer_desc;
    struct RasterizerState *bound_rasterizer;
    void *bound_rasterizer_handle;
+
+   /* Rendering stays inside each viewport's truncated extent; the user
+    * scissor rectangles narrow it further when the rasterizer enables them. */
+   struct pipe_scissor_state viewport_scissors[PIPE_MAX_VIEWPORTS];
+   struct pipe_scissor_state user_scissors[PIPE_MAX_VIEWPORTS];
+   unsigned num_viewports;
+   unsigned num_scissors;
+   bool scissors_dirty;
    void *default_sampler_state;
 
    enum mesa_prim primitive;
@@ -361,6 +369,7 @@ struct RasterizerState
    void *handle;
    void *variants[2][PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state state;
+   bool user_scissor;
 };
 
 

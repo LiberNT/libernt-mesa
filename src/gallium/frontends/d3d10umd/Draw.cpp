@@ -195,6 +195,29 @@ ResolveRasterizerVariant(Device *pDevice)
       pipe->bind_rasterizer_state(pipe, handle);
       pDevice->bound_rasterizer_handle = handle;
    }
+
+   if (pDevice->scissors_dirty) {
+      struct pipe_scissor_state states[PIPE_MAX_VIEWPORTS];
+      bool user = pDevice->bound_rasterizer && pDevice->bound_rasterizer->user_scissor;
+      unsigned count = MAX2(MAX2(pDevice->num_viewports, pDevice->num_scissors), 1u);
+
+      for (unsigned i = 0; i < count; ++i) {
+         states[i] = pDevice->viewport_scissors[i];
+         if (user) {
+            const struct pipe_scissor_state *u = &pDevice->user_scissors[i];
+            states[i].minx = MAX2(states[i].minx, u->minx);
+            states[i].miny = MAX2(states[i].miny, u->miny);
+            states[i].maxx = MIN2(states[i].maxx, u->maxx);
+            states[i].maxy = MIN2(states[i].maxy, u->maxy);
+            if (states[i].maxx < states[i].minx)
+               states[i].maxx = states[i].minx;
+            if (states[i].maxy < states[i].miny)
+               states[i].maxy = states[i].miny;
+         }
+      }
+      pipe->set_scissor_states(pipe, 0, count, states);
+      pDevice->scissors_dirty = false;
+   }
 }
 
 
