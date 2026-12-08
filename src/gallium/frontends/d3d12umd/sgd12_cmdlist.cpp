@@ -12,6 +12,7 @@
 #include "cso_cache/cso_context.h"
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
+#include "util/u_framebuffer.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_upload_mgr.h"
@@ -850,6 +851,7 @@ struct sgd12_exec_state
    struct sgd12_query_heap *active_query_heap = NULL;
    unsigned active_query_index = 0;
    bool gfx_dirty = true;
+   int rs_multisample = -1;
 };
 
 static enum mesa_prim
@@ -1050,13 +1052,21 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
    if (!pso)
       return;
 
+   /* Triangles rasterize per sample on a multisampled target, and the sample
+    * mask applies to the single sample of any other target. */
+   const int multisample = util_framebuffer_get_num_samples(&st->fb) > 1 || !(pso->sample_mask & 1);
+   if (pso->rasterizer && (st->gfx_dirty || multisample != st->rs_multisample)) {
+      struct pipe_rasterizer_state rs = pso->rasterizer->state;
+      rs.multisample = multisample;
+      cso_set_rasterizer(cso, &rs);
+      st->rs_multisample = multisample;
+   }
+
    if (st->gfx_dirty) {
       if (pso->blend)
          cso_set_blend(cso, &pso->blend->state);
       if (pso->depth_stencil)
          cso_set_depth_stencil_alpha(cso, &pso->depth_stencil->state);
-      if (pso->rasterizer)
-         cso_set_rasterizer(cso, &pso->rasterizer->state);
       pipe->set_sample_mask(pipe, pso->sample_mask);
       pipe->set_blend_color(pipe, &st->blend_color);
       pipe->set_stencil_ref(pipe, st->stencil_ref);

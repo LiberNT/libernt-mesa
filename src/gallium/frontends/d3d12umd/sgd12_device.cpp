@@ -9,6 +9,7 @@
 #include "Format.h"
 
 #include "util/u_memory.h"
+#include "util/format/u_format.h"
 
 void
 sgd12_set_error(struct sgd12_device *device, HRESULT hr)
@@ -241,6 +242,11 @@ sgd12_check_format_support(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *ca
    }
    if (FormatTranslateSupported(screen, format, true, PIPE_TEXTURE_2D, 0, PIPE_BIND_DEPTH_STENCIL) != PIPE_FORMAT_NONE)
       supported = true;
+   if (FormatTranslateSupported(screen, format, false, PIPE_TEXTURE_2D, 4, PIPE_BIND_RENDER_TARGET) != PIPE_FORMAT_NONE ||
+       FormatTranslateSupported(screen, format, true, PIPE_TEXTURE_2D, 4, PIPE_BIND_DEPTH_STENCIL) != PIPE_FORMAT_NONE)
+      *caps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+   if (FormatTranslateSupported(screen, format, false, PIPE_TEXTURE_2D, 4, PIPE_BIND_SAMPLER_VIEW) != PIPE_FORMAT_NONE)
+      *caps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
    if (!supported)
       *caps = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
 }
@@ -249,11 +255,20 @@ static VOID APIENTRY
 sgd12_check_multisample_quality_levels(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT samples,
                                        D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAGS flags, UINT *levels)
 {
-   (void)handle;
-   (void)format;
-   (void)flags;
-   /* TODO: multisampled resources; only single-sample rendering is offered */
-   *levels = samples == 1 ? 1 : 0;
+   struct pipe_screen *screen = sgd12_device_from(handle)->screen;
+
+   *levels = 0;
+   if (samples == 1) {
+      *levels = 1;
+      return;
+   }
+   /* Tiled resources are not offered, so none of them is multisampled either. */
+   if (!samples || (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE))
+      return;
+   const bool depth = util_format_is_depth_or_stencil(FormatTranslate(format, true));
+   if (FormatTranslateSupported(screen, format, depth, PIPE_TEXTURE_2D, samples,
+                                depth ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET) != PIPE_FORMAT_NONE)
+      *levels = 1;
 }
 
 static VOID APIENTRY
