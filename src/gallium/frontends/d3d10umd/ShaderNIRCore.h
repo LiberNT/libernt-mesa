@@ -23,6 +23,9 @@
 #define D3D10UMD_UAV_COUNTER_IMAGE_BASE 8u
 
 bool
+ShaderNIRIsDxil(const UINT *pShaderCode);
+
+bool
 ShaderNIRWrapDxbc(const UINT *pShaderCode,
                   mesa_shader_stage stage,
                   const D3D10DDIARG_SIGNATURE_ENTRY *in_entries, UINT in_count,

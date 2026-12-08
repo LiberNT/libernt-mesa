@@ -32,6 +32,7 @@
 #define TAG_PCSG_CHUNK DXBC_TAG('P', 'C', 'S', 'G')
 #define TAG_SHDR_CHUNK DXBC_TAG('S', 'H', 'D', 'R')
 #define TAG_SHEX_CHUNK DXBC_TAG('S', 'H', 'E', 'X')
+#define TAG_DXIL_CHUNK DXBC_TAG('D', 'X', 'I', 'L')
 
 #ifndef D3D11_SB_GLOBAL_FLAG_ENABLE_DOUBLE_PRECISION_FLOAT_OPS
 #define D3D11_SB_GLOBAL_FLAG_ENABLE_DOUBLE_PRECISION_FLOAT_OPS (1u << 12)
@@ -517,6 +518,12 @@ static const struct vkd3d_shader_compile_option shader_nir_compile_options[] = {
 };
 
 bool
+ShaderNIRIsDxil(const UINT *pShaderCode)
+{
+   return pShaderCode && pShaderCode[1] >= 6 && pShaderCode[2] == TAG_DXIL_CHUNK;
+}
+
+bool
 ShaderNIRWrapDxbc(const UINT *pShaderCode,
                   mesa_shader_stage stage,
                   const D3D10DDIARG_SIGNATURE_ENTRY *in_entries, UINT in_count,
@@ -532,9 +539,10 @@ ShaderNIRWrapDxbc(const UINT *pShaderCode,
    const UINT prog_type = (ver >> 16) & 0xffffu;
    const UINT major = (ver >> 4) & 0xfu;
 
+   const bool dxil = ShaderNIRIsDxil(pShaderCode);
    const PsSystemOutputScan ps_scan =
-      (prog_type == 0u) ? scan_ps_system_outputs(pShaderCode)
-                        : PsSystemOutputScan{ VKD3D_SHADER_SV_DEPTH, false };
+      (prog_type == 0u && !dxil) ? scan_ps_system_outputs(pShaderCode)
+                                 : PsSystemOutputScan{ VKD3D_SHADER_SV_DEPTH, false };
 
    std::vector<uint8_t> isgn_buf, osgn_buf, pcsg_buf;
    struct vkd3d_shader_dxbc_section_desc sections[4];
@@ -563,7 +571,7 @@ ShaderNIRWrapDxbc(const UINT *pShaderCode,
       }
    }
 
-   sections[num_sections].tag = (major >= 5u) ? TAG_SHEX_CHUNK : TAG_SHDR_CHUNK;
+   sections[num_sections].tag = dxil ? TAG_DXIL_CHUNK : (major >= 5u) ? TAG_SHEX_CHUNK : TAG_SHDR_CHUNK;
    sections[num_sections].data.code = pShaderCode;
    sections[num_sections].data.size = (size_t)pShaderCode[1] * sizeof(UINT);
    ++num_sections;

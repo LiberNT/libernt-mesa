@@ -102,10 +102,16 @@ sgd12_get_caps(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *caps)
       D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *models = static_cast<D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *>(caps->pData);
       if (!models->pNumShaderModelsSupported)
          return E_INVALIDARG;
-      /* TODO: report shader model 6 once DXIL from dxilconv runs through vkd3d-shader reliably */
-      if (models->pShaderModelsSupported && *models->pNumShaderModelsSupported)
-         models->pShaderModelsSupported[0] = D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011;
-      *models->pNumShaderModelsSupported = 1;
+      static const D3D12DDI_SHADER_MODEL supported[] = {
+         D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011,
+         D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011,
+      };
+      if (models->pShaderModelsSupported) {
+         const UINT count = MIN2(*models->pNumShaderModelsSupported, (UINT)ARRAY_SIZE(supported));
+         for (UINT i = 0; i < count; ++i)
+            models->pShaderModelsSupported[i] = supported[i];
+      }
+      *models->pNumShaderModelsSupported = ARRAY_SIZE(supported);
       return S_OK;
    }
    default:

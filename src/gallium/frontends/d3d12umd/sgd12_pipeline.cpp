@@ -337,7 +337,9 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
 
    struct vkd3d_shader_scan_descriptor_info scan_desc = {};
    struct vkd3d_shader_scan_hull_shader_tessellation_info hs_tess = {};
-   if (!ShaderNIRScan(&dxbc, VKD3D_SHADER_SOURCE_DXBC_TPF, stage, &scan_desc, &hs_tess)) {
+   const enum vkd3d_shader_source_type source =
+      ShaderNIRIsDxil(args->pShaderCode) ? VKD3D_SHADER_SOURCE_DXBC_DXIL : VKD3D_SHADER_SOURCE_DXBC_TPF;
+   if (!ShaderNIRScan(&dxbc, source, stage, &scan_desc, &hs_tess)) {
       vkd3d_shader_free_shader_code(&dxbc);
       sgd12_set_error(device, E_INVALIDARG);
       return;
@@ -460,7 +462,7 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
    }
 
    struct vkd3d_shader_code spirv = {};
-   const bool ok = ShaderNIRCompileSpirv(&dxbc, VKD3D_SHADER_SOURCE_DXBC_TPF, stage,
+   const bool ok = ShaderNIRCompileSpirv(&dxbc, source, stage,
                                          vk_bindings.data(), (unsigned)vk_bindings.size(),
                                          uav_counters.data(), (unsigned)uav_counters.size(),
                                          NULL, 0, &spirv);
