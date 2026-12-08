@@ -1483,6 +1483,8 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_CLEAR_RTV: {
          struct sgd12_clear_rtv_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          if (!c.view || !c.view->surface.texture)
             break;
          union pipe_color_union col;
@@ -1507,6 +1509,8 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_CLEAR_DSV: {
          struct sgd12_clear_dsv_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          if (!c.view || !c.view->surface.texture)
             break;
          unsigned pflags = 0;
@@ -1536,6 +1540,8 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_CLEAR_UAV_FLOAT: {
          struct sgd12_clear_uav_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          if (!c.view || !c.view->image.resource)
             break;
          if (c.view->image.resource->target == PIPE_BUFFER) {
@@ -1658,6 +1664,8 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_COPY_BUFFER: {
          struct sgd12_copy_buf_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          if (c.dst && c.src && c.dst->cpu && c.src->cpu && c.bytes &&
              c.dst_off + c.bytes <= c.dst->size && c.src_off + c.bytes <= c.src->size) {
             memmove(c.dst->cpu + c.dst_off, c.src->cpu + c.src_off, (size_t)c.bytes);
@@ -1667,12 +1675,16 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_COPY_TEXTURE: {
          struct sgd12_copy_tex_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          sgd12_do_copy_texture(st, &c);
          break;
       }
       case SGD12_CMD_COPY_RESOURCE: {
          struct sgd12_copy_res_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          if (!c.dst || !c.src || !c.dst->pipe || !c.src->pipe)
             break;
          if (c.dst->type == D3D12DDI_RT_BUFFER && c.src->type == D3D12DDI_RT_BUFFER) {
@@ -1695,6 +1707,8 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_RESOLVE: {
          struct sgd12_resolve_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (sgd12_predicated_out(st))
+            break;
          if (!c.dst || !c.src || !c.dst->pipe || !c.src->pipe)
             break;
          const unsigned dst_mip = c.dst_sub % MAX2(c.dst->mip_levels, 1u);
