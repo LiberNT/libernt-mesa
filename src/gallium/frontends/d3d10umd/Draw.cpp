@@ -254,6 +254,10 @@ ResolveShaderResources(Device *pDevice, mesa_shader_stage stage,
             }
          }
          views[i] = srv ? srv->handle : NULL;
+         /* A minimum LOD past the resource's last mip clamps every level away: it reads as zero. */
+         if (srv && srv->resource && !srv->resource->buffer && srv->resource->resource &&
+             srv->resource->min_lod > (float)srv->resource->resource->last_level)
+            views[i] = NULL;
       }
    }
 
