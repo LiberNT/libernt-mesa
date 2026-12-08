@@ -264,7 +264,7 @@ CreateRasterizerState(
    state.offset_point = state.offset_line = state.offset_tri =
       pRasterizerDesc->DepthBias != 0 ||
       pRasterizerDesc->SlopeScaledDepthBias != 0.0f;
-   state.multisample = /* pRasterizerDesc->MultisampleEnable */ 0;
+   state.multisample = 1;
    state.half_pixel_center = 1;
    state.bottom_edge_rule = 0;
    state.clip_halfz = 1;
@@ -349,6 +349,7 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
          default_state.fill_back = PIPE_POLYGON_MODE_FILL;
          default_state.half_pixel_center = 1;
          default_state.scissor = 1;
+         default_state.multisample = 1;
          default_state.clip_halfz = 1;
          default_state.depth_clip_near = 1;
          default_state.depth_clip_far = 1;
