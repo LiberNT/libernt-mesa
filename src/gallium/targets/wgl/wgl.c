@@ -214,6 +214,52 @@ wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
    return allow;
 }
 
+/* A Vulkan swap chain presents only on the adapter that scans out the window. */
+static bool
+wgl_hardware_adapter_owns_display(HDC hDC)
+{
+   D3DKMT_OPENADAPTERFROMHDC open;
+   D3DKMT_ADAPTERTYPE adapter_type;
+   D3DKMT_ADAPTERREGISTRYINFO reg_info;
+   D3DKMT_QUERYADAPTERINFO query;
+   HDC screen_dc = NULL;
+   bool owns = false;
+
+   memset(&open, 0, sizeof(open));
+   open.hDc = hDC;
+   if (!hDC || D3DKMTOpenAdapterFromHdc(&open) < 0) {
+      screen_dc = GetDC(NULL);
+      open.hDc = screen_dc;
+      if (!screen_dc || D3DKMTOpenAdapterFromHdc(&open) < 0)
+         open.hAdapter = 0;
+   }
+   if (screen_dc)
+      ReleaseDC(NULL, screen_dc);
+   if (!open.hAdapter)
+      return false;
+
+   memset(&adapter_type, 0, sizeof(adapter_type));
+   memset(&query, 0, sizeof(query));
+   query.hAdapter = open.hAdapter;
+   query.Type = KMTQAITYPE_ADAPTERTYPE;
+   query.pPrivateDriverData = &adapter_type;
+   query.PrivateDriverDataSize = sizeof(adapter_type);
+   if (D3DKMTQueryAdapterInfo(&query) >= 0)
+      owns = adapter_type.RenderSupported && !adapter_type.SoftwareDevice;
+
+   memset(&reg_info, 0, sizeof(reg_info));
+   query.Type = KMTQAITYPE_ADAPTERREGISTRYINFO;
+   query.pPrivateDriverData = &reg_info;
+   query.PrivateDriverDataSize = sizeof(reg_info);
+   if (owns && D3DKMTQueryAdapterInfo(&query) >= 0 &&
+       wcsstr(reg_info.AdapterString, L"Basic") != NULL)
+      owns = false;
+
+   D3DKMT_CLOSEADAPTER close_arg = { open.hAdapter };
+   (void)D3DKMTCloseAdapter(&close_arg);
+   return owns;
+}
+
 static struct pipe_screen *
 wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 {
@@ -237,7 +283,7 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 #endif
 #ifdef GALLIUM_ZINK
    if (strcmp(driver, "zink") == 0) {
-      if (!wgl_has_hardware_backend_adapter(false))
+      if (!wgl_has_hardware_backend_adapter(false) || !wgl_hardware_adapter_owns_display(hDC))
          return NULL;
       screen = zink_create_screen(winsys, NULL);
       if (screen)
