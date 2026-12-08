@@ -58,13 +58,14 @@ sgd12_get_caps(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *caps)
 
    switch (caps->Type) {
    case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
-      D3D12DDI_3DPIPELINELEVEL level = D3D12DDI_3DPIPELINELEVEL_11_0;
+      D3D12DDI_3DPIPELINELEVEL level = D3D12DDI_3DPIPELINELEVEL_11_1;
       return sgd12_copy_caps(caps, &level, sizeof(level));
    }
    case D3D12DDICAPS_TYPE_D3D12_OPTIONS: {
       D3D12DDI_D3D12_OPTIONS_DATA_0089 options = {};
       options.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_1;
       options.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
+      options.OutputMergerLogicOp = TRUE;
       options.WriteBufferImmediateQueueFlags = static_cast<D3D12DDI_COMMAND_QUEUE_FLAGS>(
          D3D12DDI_COMMAND_QUEUE_FLAG_3D | D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY);
       options.CopyQueueTimestampQueriesSupported = TRUE;

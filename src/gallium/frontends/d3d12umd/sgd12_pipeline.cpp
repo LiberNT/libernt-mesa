@@ -356,10 +356,11 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
    unsigned next_srv = 0;
    unsigned next_sampler = 0;
    unsigned next_uav = 0;
+   unsigned next_counter = 0;
    uint32_t samplers_mask = 0;
-   uint32_t images_mask = 0;
-   uint32_t image_buffers_mask = 0;
-   uint32_t msaa_images_mask = 0;
+   uint64_t images_mask = 0;
+   uint64_t image_buffers_mask = 0;
+   uint64_t msaa_images_mask = 0;
 
    for (unsigned i = 0; i < scan_desc.descriptor_count; ++i) {
       const struct vkd3d_shader_descriptor_info &d = scan_desc.descriptors[i];
@@ -412,8 +413,9 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
          vb.binding.set = D3D10UMD_DESC_SET_UAV;
          vb.binding.binding = next_uav;
          sb.slot = next_uav;
-         for (unsigned k = 0; k < count && (next_uav + k) < 8u; ++k) {
-            const uint32_t bit = 1u << (next_uav + k);
+         sb.counter = ~0u;
+         for (unsigned k = 0; k < count; ++k) {
+            const uint64_t bit = 1ull << (next_uav + k);
             images_mask |= bit;
             if (d.resource_type == VKD3D_SHADER_RESOURCE_BUFFER)
                image_buffers_mask |= bit;
@@ -426,15 +428,13 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
             cb.register_space = d.register_space;
             cb.register_index = d.register_index;
             cb.shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+            /* Counters follow the shader's UAV slots, in the order they are declared. */
             cb.binding.set = D3D10UMD_DESC_SET_UAV_COUNTER;
-            cb.binding.binding = next_uav;
+            cb.binding.binding = next_counter;
             cb.binding.count = count;
             uav_counters.push_back(cb);
-            for (unsigned k = 0; k < count && (next_uav + k) < 8u; ++k) {
-               const uint32_t cbit = 1u << (D3D10UMD_UAV_COUNTER_IMAGE_BASE + next_uav + k);
-               images_mask |= cbit;
-               image_buffers_mask |= cbit;
-            }
+            sb.counter = next_counter;
+            next_counter += count;
          }
          next_uav += count;
          break;
@@ -445,6 +445,19 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
       shader->bindings.push_back(sb);
    }
    vkd3d_shader_free_scan_descriptor_info(&scan_desc);
+
+   shader->counter_base = next_uav;
+   if (next_uav + next_counter > PIPE_MAX_SHADER_IMAGES) {
+      /* TODO: more UAVs and counters than the driver's image slots */
+      vkd3d_shader_free_shader_code(&dxbc);
+      sgd12_set_error(device, E_INVALIDARG);
+      return;
+   }
+   for (unsigned k = 0; k < next_counter; ++k) {
+      const uint64_t cbit = 1ull << (next_uav + k);
+      images_mask |= cbit;
+      image_buffers_mask |= cbit;
+   }
 
    struct vkd3d_shader_code spirv = {};
    const bool ok = ShaderNIRCompileSpirv(&dxbc, VKD3D_SHADER_SOURCE_DXBC_TPF, stage,
@@ -458,7 +471,8 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
    }
 
    nir_shader *nir = ShaderNIRFromSpirv(device->screen, stage, &spirv,
-                                        shader->vs_input_driver_loc, &shader->num_vs_inputs);
+                                        shader->vs_input_driver_loc, &shader->num_vs_inputs,
+                                        shader->counter_base);
    vkd3d_shader_free_shader_code(&spirv);
    if (!nir) {
       sgd12_set_error(device, E_OUTOFMEMORY);

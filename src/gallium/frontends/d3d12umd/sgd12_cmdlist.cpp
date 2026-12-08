@@ -900,7 +900,7 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
    unsigned num_srvs = 0;
    void *samplers[SGD12_MAX_SAMPLERS] = {};
    unsigned num_samplers = 0;
-   struct pipe_image_view images[SGD12_MAX_UAVS * 2] = {};
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES] = {};
    unsigned num_images = 0;
 
    for (const struct sgd12_binding &b : shader->bindings) {
@@ -1016,8 +1016,9 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
                                                  (uint64_t)(b.table_offset + k) * SGD12_DESCRIPTOR_SIZE));
                if (d && d->type == SGD12_DESC_VIEW && d->view) {
                   images[slot] = d->view->image;
-                  if (d->view->counter && d->view->counter->pipe) {
-                     const unsigned cslot = D3D10UMD_UAV_COUNTER_IMAGE_BASE + slot;
+                  if (b.counter != ~0u && d->view->counter && d->view->counter->pipe) {
+                     const unsigned cslot = shader->counter_base + b.counter + k;
+                     assert(cslot < PIPE_MAX_SHADER_IMAGES);
                      images[cslot].resource = d->view->counter->pipe;
                      images[cslot].format = PIPE_FORMAT_R32_UINT;
                      images[cslot].access = PIPE_IMAGE_ACCESS_READ_WRITE;
@@ -1847,6 +1848,6 @@ sgd12_execute_buffer(struct sgd12_queue *queue, const uint8_t *data, size_t size
       queue->pipe->set_sampler_views(queue->pipe, (mesa_shader_stage)s, 0, 0, SGD12_MAX_SRVS, NULL);
       queue->pipe->bind_sampler_states(queue->pipe, (mesa_shader_stage)s, 0, 0, NULL);
       if (queue->pipe->set_shader_images)
-         queue->pipe->set_shader_images(queue->pipe, (mesa_shader_stage)s, 0, 0, SGD12_MAX_UAVS * 2, NULL);
+         queue->pipe->set_shader_images(queue->pipe, (mesa_shader_stage)s, 0, 0, PIPE_MAX_SHADER_IMAGES, NULL);
    }
 }
