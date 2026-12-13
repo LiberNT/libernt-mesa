@@ -92,6 +92,11 @@ sgd12_get_caps(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *caps)
       memory.CacheCoherent = TRUE;
       return sgd12_copy_caps(caps, &memory, MIN2(caps->DataSize, (UINT)sizeof(memory)));
    }
+   case D3D12DDICAPS_TYPE_0022_TEXTURE_LAYOUT: {
+      D3D12DDI_TEXTURE_LAYOUT_CAPS_0026 layouts = {};
+      layouts.SupportsRowMajorTexture = TRUE;
+      return sgd12_copy_caps(caps, &layouts, sizeof(layouts));
+   }
    case D3D12DDICAPS_TYPE_GPUVA_CAPS: {
       D3D12DDI_GPUVA_CAPS_0004 gpuva = {};
       gpuva.MaxGPUVirtualAddressBitsPerResource = sizeof(void *) == 4 ? 31 : 40;

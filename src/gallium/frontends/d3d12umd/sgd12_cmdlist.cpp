@@ -857,6 +857,7 @@ struct sgd12_exec_state
    unsigned num_vps = 0;
    struct pipe_scissor_state scissors[SGD12_MAX_VIEWPORTS] = {};
    unsigned num_scissors = 0;
+   unsigned scissors_sent = SGD12_MAX_VIEWPORTS;
    struct pipe_blend_color blend_color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
    struct pipe_stencil_ref stencil_ref = {};
    bool predicated_out = false;
@@ -1197,9 +1198,8 @@ sgd12_update_framebuffer(struct sgd12_exec_state *st)
          const struct pipe_viewport_state *vp = &st->vps[i];
          const float right = ceilf(CLAMP(vp->translate[0] + fabsf(vp->scale[0]), 0.0f, limit));
          const float bottom = ceilf(CLAMP(vp->translate[1] + fabsf(vp->scale[1]), 0.0f, limit));
-         const bool cut = i < st->num_scissors;
-         width = MAX2(width, cut ? MIN2((unsigned)right, (unsigned)st->scissors[i].maxx) : (unsigned)right);
-         height = MAX2(height, cut ? MIN2((unsigned)bottom, (unsigned)st->scissors[i].maxy) : (unsigned)bottom);
+         width = MAX2(width, MIN2((unsigned)right, (unsigned)st->scissors[i].maxx));
+         height = MAX2(height, MIN2((unsigned)bottom, (unsigned)st->scissors[i].maxy));
       }
    }
    if (st->fb.width == width && st->fb.height == height && st->fb.forced_samples == forced)
@@ -1333,11 +1333,16 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
    /* Viewports and scissors */
    if (st->num_vps)
       pipe->set_viewport_states(pipe, 0, st->num_vps, st->vps);
-   if (st->num_scissors) {
-      pipe->set_scissor_states(pipe, 0, st->num_scissors, st->scissors);
-   } else if (st->fb.width && st->fb.height) {
-      struct pipe_scissor_state def_sc = { 0, 0, st->fb.width, st->fb.height };
-      pipe->set_scissor_states(pipe, 0, 1, &def_sc);
+   {
+      /* A viewport or a scissor that is not set lets nothing through. */
+      const unsigned used = MIN2(st->num_vps, st->num_scissors);
+      const unsigned sent = MAX2(used, st->scissors_sent);
+      struct pipe_scissor_state scissors[SGD12_MAX_VIEWPORTS] = {};
+
+      memcpy(scissors, st->scissors, used * sizeof(scissors[0]));
+      if (sent)
+         pipe->set_scissor_states(pipe, 0, sent, scissors);
+      st->scissors_sent = used;
    }
 
    /* Shader bindings */
@@ -1887,6 +1892,7 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
          const unsigned count = MIN2((unsigned)hdr.aux, SGD12_MAX_VIEWPORTS);
          const D3D12DDI_RECT *rects = reinterpret_cast<const D3D12DDI_RECT *>(payload);
          st->num_scissors = count;
+         memset(st->scissors, 0, sizeof(st->scissors));
          for (unsigned i = 0; i < count; ++i) {
             st->scissors[i].minx = rects[i].left > 0 ? (unsigned)rects[i].left : 0u;
             st->scissors[i].miny = rects[i].top > 0 ? (unsigned)rects[i].top : 0u;
