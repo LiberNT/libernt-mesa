@@ -180,6 +180,7 @@ init_scene_texture(struct lp_scene_surface *ssurf, struct pipe_surface *psurf)
                                        LP_TEX_USAGE_READ_WRITE);
    assert(ssurf->map);
    ssurf->format_bytes = util_format_get_blocksize(psurf->format);
+   ssurf->format_alignment = llvmpipe_get_format_alignment(psurf->format);
    ssurf->nr_samples = util_res_sample_count(psurf->texture);
    ssurf->base_layer = psurf->first_layer;
    ssurf->layer_count = psurf->last_layer - psurf->first_layer + 1;

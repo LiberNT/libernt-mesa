@@ -3563,7 +3563,16 @@ lp_build_fpstate_get(struct gallivm_state *gallivm)
                          &mxcsr_ptr8, 1, 0);
       return mxcsr_ptr;
    }
+#if DETECT_ARCH_AARCH64
+   LLVMTypeRef int64_type = LLVMInt64TypeInContext(gallivm->context);
+   LLVMValueRef fpcr_ptr = lp_build_alloca(gallivm, int64_type, "fpcr_ptr");
+   LLVMValueRef fpcr = lp_build_intrinsic(gallivm->builder, "llvm.aarch64.get.fpcr",
+                                          int64_type, NULL, 0, 0);
+   LLVMBuildStore(gallivm->builder, fpcr, fpcr_ptr);
+   return fpcr_ptr;
+#else
    return 0;
+#endif
 }
 
 void
@@ -3594,6 +3603,20 @@ lp_build_fpstate_set_denorms_zero(struct gallivm_state *gallivm,
       LLVMBuildStore(builder, mxcsr, mxcsr_ptr);
       lp_build_fpstate_set(gallivm, mxcsr_ptr);
    }
+#if DETECT_ARCH_AARCH64
+   const uint64_t flush_to_zero = 1u << 24;
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMTypeRef int64_type = LLVMInt64TypeInContext(gallivm->context);
+   LLVMValueRef fpcr_ptr = lp_build_fpstate_get(gallivm);
+   LLVMValueRef fpcr = LLVMBuildLoad2(builder, int64_type, fpcr_ptr, "fpcr");
+
+   if (zero)
+      fpcr = LLVMBuildOr(builder, fpcr, LLVMConstInt(int64_type, flush_to_zero, 0), "");
+   else
+      fpcr = LLVMBuildAnd(builder, fpcr, LLVMConstInt(int64_type, ~flush_to_zero, 0), "");
+   LLVMBuildStore(builder, fpcr, fpcr_ptr);
+   lp_build_fpstate_set(gallivm, fpcr_ptr);
+#endif
 }
 
 
@@ -3610,4 +3633,10 @@ lp_build_fpstate_set(struct gallivm_state *gallivm,
                          LLVMVoidTypeInContext(gallivm->context),
                          &mxcsr_ptr, 1, 0);
    }
+#if DETECT_ARCH_AARCH64
+   LLVMValueRef fpcr = LLVMBuildLoad2(gallivm->builder, LLVMInt64TypeInContext(gallivm->context),
+                                      mxcsr_ptr, "fpcr");
+   lp_build_intrinsic(gallivm->builder, "llvm.aarch64.set.fpcr",
+                      LLVMVoidTypeInContext(gallivm->context), &fpcr, 1, 0);
+#endif
 }

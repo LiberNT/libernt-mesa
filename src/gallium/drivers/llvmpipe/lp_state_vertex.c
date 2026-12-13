@@ -93,7 +93,22 @@ llvmpipe_set_vertex_buffers(struct pipe_context *pipe,
 
    llvmpipe->dirty |= LP_NEW_VERTEX;
 
+   memset(llvmpipe->vertex_buffer_end, 0xff, sizeof(llvmpipe->vertex_buffer_end));
+
    draw_set_vertex_buffers(llvmpipe->draw, count, buffers);
+}
+
+
+static void
+llvmpipe_set_buffer_ends(struct pipe_context *pipe, unsigned count,
+                         const unsigned *vertex_ends, unsigned index_end)
+{
+   struct llvmpipe_context *llvmpipe = llvmpipe_context(pipe);
+
+   assert(count <= PIPE_MAX_ATTRIBS);
+   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
+      llvmpipe->vertex_buffer_end[i] = i < count ? vertex_ends[i] : ~0u;
+   llvmpipe->index_buffer_end = index_end;
 }
 
 
@@ -105,4 +120,6 @@ llvmpipe_init_vertex_funcs(struct llvmpipe_context *llvmpipe)
    llvmpipe->pipe.delete_vertex_elements_state = llvmpipe_delete_vertex_elements_state;
 
    llvmpipe->pipe.set_vertex_buffers = llvmpipe_set_vertex_buffers;
+   llvmpipe->pipe.set_buffer_ends = llvmpipe_set_buffer_ends;
+   llvmpipe_set_buffer_ends(&llvmpipe->pipe, 0, NULL, ~0u);
 }

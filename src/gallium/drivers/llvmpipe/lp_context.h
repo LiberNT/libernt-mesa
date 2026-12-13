@@ -99,6 +99,8 @@ struct llvmpipe_context {
 
    struct pipe_viewport_state viewports[PIPE_MAX_VIEWPORTS];
    struct pipe_vertex_buffer vertex_buffer[PIPE_MAX_ATTRIBS];
+   unsigned vertex_buffer_end[PIPE_MAX_ATTRIBS];
+   unsigned index_buffer_end;
 
    struct pipe_shader_buffer ssbos[MESA_SHADER_MESH_STAGES][LP_MAX_TGSI_SHADER_BUFFERS];
    struct pipe_image_view images[MESA_SHADER_MESH_STAGES][LP_MAX_TGSI_SHADER_IMAGES];
@@ -169,6 +171,9 @@ struct llvmpipe_context {
    struct util_shader_variant *fs_variant_pin;
 
    bool permit_linear_rasterizer;
+
+   /** Multisampled lines that cover all samples of a pixel are being drawn */
+   bool whole_pixel_lines;
    bool single_vp;
 
    /** Currently bound setup variant; pinned via the screen's setup cache. */

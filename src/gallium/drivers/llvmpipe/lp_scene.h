@@ -125,6 +125,7 @@ struct lp_scene_surface {
    unsigned stride;
    unsigned layer_stride;
    unsigned format_bytes;
+   unsigned format_alignment;
    unsigned sample_stride;
    unsigned nr_samples;
    unsigned base_layer;
@@ -160,7 +161,7 @@ struct lp_scene {
    unsigned fb_max_layer;
 
    /* fixed point sample positions. */
-   int32_t fixed_sample_pos[LP_MAX_SAMPLES][2];
+   int32_t fixed_sample_pos[LP_MAX_RASTER_SAMPLES][2];
 
    /* max samples for bound framebuffer */
    unsigned fb_max_samples;

@@ -206,6 +206,16 @@ lp_build_fetch_rgtc_rgba_aos(struct gallivm_state *gallivm,
                              LLVMValueRef j,
                              LLVMValueRef cache);
 
+void
+lp_build_fetch_rgtc_rgba_soa(struct gallivm_state *gallivm,
+                             const struct util_format_description *format_desc,
+                             struct lp_type type,
+                             LLVMValueRef base_ptr,
+                             LLVMValueRef offset,
+                             LLVMValueRef i,
+                             LLVMValueRef j,
+                             LLVMValueRef rgba_out[4]);
+
 /*
  * special float formats
  */

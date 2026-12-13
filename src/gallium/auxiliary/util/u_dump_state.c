@@ -371,6 +371,8 @@ util_dump_rasterizer_state(FILE *stream, const struct pipe_rasterizer_state *sta
    util_dump_member(stream, bool, state, sprite_coord_mode);
    util_dump_member(stream, bool, state, point_quad_rasterization);
    util_dump_member(stream, bool, state, point_line_tri_clip);
+   util_dump_member(stream, bool, state, offset_units_exact);
+   util_dump_member(stream, bool, state, line_whole_pixels);
    util_dump_member(stream, bool, state, point_size_per_vertex);
    util_dump_member(stream, bool, state, multisample);
    util_dump_member(stream, bool, state, line_smooth);
@@ -676,6 +678,7 @@ util_dump_framebuffer_state(FILE *stream, const struct pipe_framebuffer_state *s
    util_dump_member(stream, uint, state, width);
    util_dump_member(stream, uint, state, height);
    util_dump_member(stream, uint, state, samples);
+   util_dump_member(stream, uint, state, forced_samples);
    util_dump_member(stream, uint, state, layers);
    util_dump_member(stream, uint, state, nr_cbufs);
    util_dump_member_array_val(stream, surface, state, cbufs);

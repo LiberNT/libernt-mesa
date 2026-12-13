@@ -184,6 +184,7 @@ struct lp_bld_tgsi_system_values {
    LLVMTypeRef sample_pos_type;
    LLVMValueRef sample_pos;
    LLVMValueRef sample_mask_in;
+   LLVMValueRef rasterization_samples;
    LLVMValueRef view_index;
    LLVMValueRef subgroup_id;
    LLVMValueRef num_subgroups;

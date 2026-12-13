@@ -47,6 +47,19 @@ FormatTranslateSupported(struct pipe_screen *screen,
                          unsigned bind);
 
 enum pipe_format
+DepthStencilSamplerViewFormat(struct pipe_screen *screen, struct pipe_resource *resource, DXGI_FORMAT view_format,
+                              enum pipe_format format);
+
+unsigned
+DepthStencilSamplerViewSwizzle(struct pipe_resource *resource, DXGI_FORMAT view_format, unsigned swizzle);
+
+bool
+FormatMultisamples(DXGI_FORMAT Format);
+
+bool
+FormatAllowsTypedStore(DXGI_FORMAT Format);
+
+enum pipe_format
 FormatCompressedSource(DXGI_FORMAT Format, enum pipe_format storage);
 
 const char *

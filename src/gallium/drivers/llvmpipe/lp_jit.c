@@ -139,6 +139,8 @@ lp_jit_init_types(struct gallivm_state *gallivm,
       elem_types[LP_JIT_THREAD_DATA_RASTER_STATE_VIEWPORT_INDEX] =
       elem_types[LP_JIT_THREAD_DATA_RASTER_STATE_VIEW_INDEX] =
             LLVMInt32TypeInContext(lc);
+      elem_types[LP_JIT_THREAD_DATA_HIGH_MASK] =
+            LLVMArrayType(LLVMInt64TypeInContext(lc), LP_RASTER_MASKS - 2);
 
       thread_data_type = LLVMStructTypeInContext(lc, elem_types,
                                                  ARRAY_SIZE(elem_types), 0);

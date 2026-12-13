@@ -32,6 +32,7 @@
 
 
 #include "Shader.h"
+#include "OutputMerger.h"
 #include "ShaderNIR.h"
 #include "ShaderParse.h"
 #include "State.h"
@@ -44,6 +45,7 @@
 #include "util/u_gen_mipmap.h"
 #include "util/u_pack_color.h"
 #include "util/u_sampler.h"
+#include "util/u_surface.h"
 #include "util/format/u_format.h"
 
 
@@ -382,13 +384,8 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       pDevice->velems_changed = true;
    }
 
-   if (pDevice->so_variant_handle &&
-       (pDevice->so_variant_vs == pShader || pDevice->so_variant_gs == pShader)) {
-      pipe->delete_vs_state(pipe, pDevice->so_variant_handle);
-      pDevice->so_variant_handle = NULL;
-      pDevice->so_variant_vs = NULL;
-      pDevice->so_variant_gs = NULL;
-   }
+   if (pDevice->so_variant_shader == pShader || pDevice->so_variant_gs == pShader)
+      DeleteStreamOutputVariant(pDevice);
 
 #if HAVE_VKD3D_SHADER
    if (pShader->is_nir)
@@ -657,12 +654,11 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_VERTEX;
-   pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
 #if HAVE_VKD3D_SHADER
    if (ShaderShouldUseNIR(pCode)) {
-      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_VERTEX, pCode, pSignatures, NULL)) {
+      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_VERTEX, pCode, pSignatures, NULL, NULL)) {
          SetError(hDevice, E_FAIL);
          return;
       }
@@ -709,6 +705,7 @@ VsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    }
    pDevice->bound_vs = pShader;
    pDevice->sampler_views_dirty[MESA_SHADER_VERTEX] = true;
+   pDevice->uavs_dirty[MESA_SHADER_VERTEX] = true;
    if (!state) {
       state = pDevice->empty_vs;
    }
@@ -807,18 +804,28 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
                      __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures) // IN
 {
    LOG_ENTRYPOINT();
+   CreateGeometryShaderStreams(hDevice, pShaderCode, hShader, pSignatures, NULL);
+}
 
+
+void
+CreateGeometryShaderStreams(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+   const struct shader_streams *pStreams)
+{
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_GEOMETRY;
-   pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
 #if HAVE_VKD3D_SHADER
    if (ShaderShouldUseNIR(pShaderCode)) {
-      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_GEOMETRY, pShaderCode, pSignatures, NULL)) {
+      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_GEOMETRY, pShaderCode, pSignatures, NULL, pStreams)) {
          SetError(hDevice, E_FAIL);
          return;
       }
@@ -864,6 +871,7 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    pDevice->gs_bound = has_code;
    pDevice->bound_gs = pDevice->gs_bound ? pShader : NULL;
    pDevice->sampler_views_dirty[MESA_SHADER_GEOMETRY] = true;
+   pDevice->uavs_dirty[MESA_SHADER_GEOMETRY] = true;
    if (pShader && !has_code) {
       pDevice->bound_empty_gs = pShader;
       pipe->bind_gs_state(pipe, NULL);
@@ -992,7 +1000,7 @@ CreateGeometryShaderWithStreamOutput(
    __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)                                              // IN
 {
    CreateGeometryShaderWithStreamOutputStrides(hDevice, pData, NULL, 0,
-                                               hShader, hRTShader, pSignatures);
+                                               hShader, hRTShader, pSignatures, NULL, NULL);
 }
 
 
@@ -1004,7 +1012,9 @@ CreateGeometryShaderWithStreamOutputStrides(
    UINT NumStrides,
    D3D10DDI_HSHADER hShader,
    D3D10DDI_HRTSHADER hRTShader,
-   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)
+   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+   const UINT *pEntryStreams,
+   const struct shader_streams *pStreams)
 {
    LOG_ENTRYPOINT();
 
@@ -1022,7 +1032,7 @@ CreateGeometryShaderWithStreamOutputStrides(
 #if HAVE_VKD3D_SHADER
       if (ShaderShouldUseNIR(pData->pShaderCode)) {
          if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_GEOMETRY,
-                               pData->pShaderCode, pSignatures, NULL)) {
+                               pData->pShaderCode, pSignatures, NULL, pStreams)) {
             SetError(hDevice, E_FAIL);
             return;
          }
@@ -1037,7 +1047,6 @@ CreateGeometryShaderWithStreamOutputStrides(
                                                           MESA_SHADER_GEOMETRY));
       }
    }
-   pShader->output_resolved = (pShader->state.tokens != NULL || pShader->is_nir);
 
    for (unsigned i = 0; i < pData->NumEntries; ++i) {
       CONST D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY* pOutputStreamDecl =
@@ -1064,6 +1073,12 @@ CreateGeometryShaderWithStreamOutputStrides(
          ++num_holes;
       } else {
          unsigned idx = i - num_holes;
+         const unsigned stream = pEntryStreams ? pEntryStreams[i] : 0;
+         if (idx >= ARRAY_SIZE(pShader->state.stream_output.output)) {
+            SetError(hDevice, E_INVALIDARG);
+            return;
+         }
+         pShader->state.stream_output.output[idx].stream = stream;
          pShader->state.stream_output.output[idx].start_component =
             start_component;
          pShader->state.stream_output.output[idx].num_components =
@@ -1071,7 +1086,7 @@ CreateGeometryShaderWithStreamOutputStrides(
          pShader->state.stream_output.output[idx].output_buffer =
             pOutputStreamDecl->OutputSlot;
          pShader->state.stream_output.output[idx].register_index =
-            ShaderFindOutputMapping(pShader, pOutputStreamDecl->RegisterIndex);
+            ShaderFindOutputMapping(pShader, stream, pOutputStreamDecl->RegisterIndex);
          pShader->state.stream_output.output[idx].dst_offset =
             total_components[pOutputStreamDecl->OutputSlot];
          if (pOutputStreamDecl->OutputSlot != 0)
@@ -1101,6 +1116,27 @@ CreateGeometryShaderWithStreamOutputStrides(
       pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
    else
       pShader->handle = NULL;
+}
+
+
+/* A primitive without a buffer to take it still counts as one that needed
+ * storage, so a target with no room stands in when none is bound. */
+void
+BindStreamOutputTargets(Device *pDevice, unsigned count, const unsigned *offsets)
+{
+   static const unsigned start = 0;
+   struct pipe_context *pipe = pDevice->pipe;
+   bool bound = false;
+
+   if (!pipe->set_stream_output_targets)
+      return;
+   assert(count <= PIPE_MAX_SO_BUFFERS);
+   for (unsigned i = 0; i < count; ++i)
+      bound |= pDevice->so_targets[i] != NULL;
+   if (bound || !pDevice->empty_so_target)
+      pipe->set_stream_output_targets(pipe, count, pDevice->so_targets, offsets, MESA_PRIM_UNKNOWN);
+   else
+      pipe->set_stream_output_targets(pipe, 1, &pDevice->empty_so_target, &start, MESA_PRIM_UNKNOWN);
 }
 
 
@@ -1151,11 +1187,11 @@ SoSetTargets(D3D10DDI_HDEVICE hDevice,                                     // IN
             resource->so_target = so_target;
          }
       }
-      pDevice->so_targets[i] = so_target;
+      pipe_so_target_reference(&pDevice->so_targets[i], so_target);
    }
 
    for (i = 0; i < ClearTargets; ++i) {
-      pDevice->so_targets[SOTargets + i] = NULL;
+      pipe_so_target_reference(&pDevice->so_targets[SOTargets + i], NULL);
    }
 
    if (!pipe->set_stream_output_targets) {
@@ -1163,8 +1199,7 @@ SoSetTargets(D3D10DDI_HDEVICE hDevice,                                     // IN
       return;
    }
 
-   pipe->set_stream_output_targets(pipe, SOTargets, pDevice->so_targets,
-                                   pOffsets, MESA_PRIM_UNKNOWN);
+   BindStreamOutputTargets(pDevice, SOTargets, pOffsets);
 }
 
 
@@ -1194,12 +1229,11 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_FRAGMENT;
-   pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
 #if HAVE_VKD3D_SHADER
    if (ShaderShouldUseNIR(pShaderCode)) {
-      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_FRAGMENT, pShaderCode, pSignatures, NULL)) {
+      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_FRAGMENT, pShaderCode, pSignatures, NULL, NULL)) {
          SetError(hDevice, E_FAIL);
          return;
       }
@@ -1245,11 +1279,15 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    pDevice->ps_bound = state != NULL;
    pDevice->bound_ps = state ? CastShader(hShader) : NULL;
    pDevice->sampler_views_dirty[MESA_SHADER_FRAGMENT] = true;
+   pDevice->uavs_dirty[MESA_SHADER_FRAGMENT] = true;
    if (!state) {
       state = pDevice->empty_fs;
    }
 
    pipe->bind_fs_state(pipe, state);
+   if (pDevice->bound_ps)
+      ScanShaderOutputs(pDevice->bound_ps);
+   BindBlendState(pDevice);
 }
 
 
@@ -1402,31 +1440,6 @@ CalcPrivateShaderResourceViewSize1(
  * ----------------------------------------------------------------------
  */
 
-static enum pipe_format
-DepthStencilSamplerViewFormat(struct pipe_screen *screen,
-                              struct pipe_resource *resource,
-                              DXGI_FORMAT view_format,
-                              enum pipe_format format)
-{
-   bool stencil;
-   enum pipe_format view;
-
-   if (!util_format_is_depth_or_stencil(resource->format))
-      return format;
-
-   stencil = view_format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
-             view_format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
-   view = stencil ? util_format_stencil_only(resource->format) :
-                    util_format_get_depth_only(resource->format);
-   if (view != PIPE_FORMAT_NONE &&
-       screen->is_format_supported(screen, view, resource->target,
-                                   resource->nr_samples, resource->nr_samples,
-                                   PIPE_BIND_SAMPLER_VIEW))
-      return view;
-   return format;
-}
-
-
 void APIENTRY
 CreateShaderResourceView(
    D3D10DDI_HDEVICE hDevice,                                                     // IN
@@ -1446,7 +1459,7 @@ CreateShaderResourceView(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
-   resource = pRes ? pRes->resource : NULL;
+   resource = PlaneOfView(pRes, pCreateSRView->Format);
    format = FormatTranslateSupported(pipe->screen, pCreateSRView->Format,
                                      false, resource->target,
                                      resource->nr_samples,
@@ -1462,6 +1475,10 @@ CreateShaderResourceView(
    u_sampler_view_default_template(&desc,
                                    resource,
                                    format);
+   desc.swizzle_r = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_r);
+   desc.swizzle_g = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_g);
+   desc.swizzle_b = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_b);
+   desc.swizzle_a = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_a);
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -1547,7 +1564,7 @@ CreateShaderResourceView1(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
-   resource = pRes ? pRes->resource : NULL;
+   resource = PlaneOfView(pRes, pCreateSRView->Format);
    format = FormatTranslateSupported(pipe->screen, pCreateSRView->Format,
                                      false, resource->target,
                                      resource->nr_samples,
@@ -1563,6 +1580,10 @@ CreateShaderResourceView1(
    u_sampler_view_default_template(&desc,
                                    resource,
                                    format);
+   desc.swizzle_r = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_r);
+   desc.swizzle_g = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_g);
+   desc.swizzle_b = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_b);
+   desc.swizzle_a = DepthStencilSamplerViewSwizzle(resource, pCreateSRView->Format, desc.swizzle_a);
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -1696,10 +1717,17 @@ GenMips(D3D10DDI_HDEVICE hDevice,                           // IN
 
 
 unsigned
-ShaderFindOutputMapping(Shader *shader, unsigned registerIndex)
+ShaderFindOutputMapping(Shader *shader, unsigned stream, unsigned registerIndex)
 {
    if (!shader || (!shader->state.tokens && !shader->is_nir))
       return registerIndex;
+
+   if (shader->is_nir) {
+      if (stream < D3D10UMD_MAX_STREAMS && registerIndex < D3D10UMD_MAX_STREAM_REGISTERS &&
+          shader->output_slots[stream][registerIndex] != 0xff)
+         return shader->output_slots[stream][registerIndex];
+      return registerIndex;
+   }
 
    for (unsigned i = 0; i < PIPE_MAX_SHADER_OUTPUTS; ++i) {
       if (shader->output_mapping[i] == registerIndex)
@@ -1736,7 +1764,7 @@ CreateHullShader(
 
    pShader->type = MESA_SHADER_TESS_CTRL;
 #if HAVE_VKD3D_SHADER
-   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_TESS_CTRL, pShaderCode, NULL, pSignatures)) {
+   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_TESS_CTRL, pShaderCode, NULL, pSignatures, NULL)) {
       pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
       if (pShader->handle)
          return;
@@ -1764,7 +1792,7 @@ CreateDomainShader(
 
    pShader->type = MESA_SHADER_TESS_EVAL;
 #if HAVE_VKD3D_SHADER
-   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_TESS_EVAL, pShaderCode, NULL, pSignatures)) {
+   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_TESS_EVAL, pShaderCode, NULL, pSignatures, NULL)) {
       pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 3u, 1u);
       if (pShader->handle) {
          pShader->ds_variants[2][0] = pShader->handle;
@@ -1777,6 +1805,79 @@ CreateDomainShader(
    (void)pSignatures;
 #endif
    SetError(hDevice, E_FAIL);
+}
+
+
+void
+DeleteStreamOutputVariant(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   void *handle = pDevice->so_variant_handle;
+
+   if (!handle)
+      return;
+   assert(pDevice->so_variant_shader && pDevice->so_variant_gs);
+   if (pDevice->so_variant_shader->type == MESA_SHADER_TESS_EVAL) {
+      if (pDevice->bound_ds_handle == handle) {
+         pipe->bind_tes_state(pipe, pDevice->bound_ds ? pDevice->bound_ds->handle : NULL);
+         pDevice->bound_ds_handle = pDevice->bound_ds ? pDevice->bound_ds->handle : NULL;
+      }
+      pipe->delete_tes_state(pipe, handle);
+   } else {
+      Shader *vs = pDevice->bound_vs;
+
+      pipe->bind_vs_state(pipe, vs && vs->handle ? vs->handle : pDevice->empty_vs);
+      pipe->delete_vs_state(pipe, handle);
+   }
+   pDevice->so_variant_handle = NULL;
+   pDevice->so_variant_shader = NULL;
+   pDevice->so_variant_gs = NULL;
+}
+
+
+/*
+ * Without geometry shader code the last vertex processing stage feeds stream
+ * output: it needs a pipe shader that carries the declaration.
+ */
+void *
+GetStreamOutputVariant(Device *pDevice, Shader *pShader, unsigned prim, unsigned partitioning)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *gs = pDevice->bound_empty_gs;
+
+   assert(gs && pShader);
+   assert(pShader->type == MESA_SHADER_VERTEX || pShader->type == MESA_SHADER_TESS_EVAL);
+   if (pDevice->so_variant_handle && pDevice->so_variant_shader == pShader &&
+       pDevice->so_variant_gs == gs && pDevice->so_variant_prim == prim &&
+       pDevice->so_variant_partitioning == partitioning)
+      return pDevice->so_variant_handle;
+
+   DeleteStreamOutputVariant(pDevice);
+
+   struct pipe_stream_output_info info = gs->state.stream_output;
+   void *handle = NULL;
+
+   for (unsigned i = 0; i < info.num_outputs; ++i)
+      info.output[i].register_index =
+         ShaderFindOutputMapping(pShader, 0, info.output[i].register_index);
+   if (pShader->is_nir) {
+#if HAVE_VKD3D_SHADER
+      handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, &info, prim, partitioning);
+#endif
+   } else if (pShader->type == MESA_SHADER_VERTEX) {
+      struct pipe_shader_state state = pShader->state;
+
+      state.stream_output = info;
+      handle = pipe->create_vs_state(pipe, &state);
+   }
+   if (handle) {
+      pDevice->so_variant_handle = handle;
+      pDevice->so_variant_shader = pShader;
+      pDevice->so_variant_gs = gs;
+      pDevice->so_variant_prim = prim;
+      pDevice->so_variant_partitioning = partitioning;
+   }
+   return handle;
 }
 
 
@@ -1796,7 +1897,10 @@ ResolveDomainShaderVariant(Device *pDevice)
    unsigned part = (hs && hs->tess_partitioning >= 1 && hs->tess_partitioning <= 4)
       ? hs->tess_partitioning : 1u;
 
-   void *variant = ds->ds_variants[out_prim - 1][part - 1];
+   void *variant = pDevice->bound_empty_gs
+      ? GetStreamOutputVariant(pDevice, ds, out_prim, part) : NULL;
+   if (!variant)
+      variant = ds->ds_variants[out_prim - 1][part - 1];
 #if HAVE_VKD3D_SHADER
    if (!variant) {
       variant = ShaderCreatePipeStateFromNIR(pDevice, ds, NULL, out_prim, part);
@@ -1823,6 +1927,7 @@ HsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 
    pDevice->bound_hs = state ? pShader : NULL;
    pDevice->sampler_views_dirty[MESA_SHADER_TESS_CTRL] = true;
+   pDevice->uavs_dirty[MESA_SHADER_TESS_CTRL] = true;
    if (pipe->bind_tcs_state)
       pipe->bind_tcs_state(pipe, state);
 }
@@ -1863,6 +1968,7 @@ DsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    pDevice->bound_ds = state ? pShader : NULL;
    pDevice->bound_ds_handle = state;
    pDevice->sampler_views_dirty[MESA_SHADER_TESS_EVAL] = true;
+   pDevice->uavs_dirty[MESA_SHADER_TESS_EVAL] = true;
    if (pipe->bind_tes_state)
       pipe->bind_tes_state(pipe, state);
 }
@@ -1905,7 +2011,7 @@ CreateComputeShader(
 
    pShader->type = MESA_SHADER_COMPUTE;
 #if HAVE_VKD3D_SHADER
-   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_COMPUTE, pShaderCode, NULL, NULL)) {
+   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_COMPUTE, pShaderCode, NULL, NULL, NULL)) {
       pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
       if (pShader->handle)
          return;
@@ -1928,6 +2034,7 @@ CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 
    pDevice->bound_cs = state ? pShader : NULL;
    pDevice->sampler_views_dirty[MESA_SHADER_COMPUTE] = true;
+   pDevice->uavs_dirty[MESA_SHADER_COMPUTE] = true;
    if (pipe->bind_compute_state)
       pipe->bind_compute_state(pipe, state);
 }
@@ -2052,7 +2159,7 @@ CreateUnorderedAccessView(
    struct pipe_context *pipe = pDevice->pipe;
    UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
    Resource *pRes = CastResource(pCreateUAV->hDrvResource);
-   struct pipe_resource *resource = pRes ? pRes->resource : NULL;
+   struct pipe_resource *resource = PlaneOfView(pRes, pCreateUAV->Format);
 
    memset(pUAV, 0, sizeof(*pUAV));
    if (!resource) {
@@ -2159,6 +2266,18 @@ CreateUnorderedAccessView(
 }
 
 
+void
+MarkUnorderedAccessViewsDirty(Device *pDevice, bool compute)
+{
+   if (compute) {
+      pDevice->uavs_dirty[MESA_SHADER_COMPUTE] = true;
+      return;
+   }
+   for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT; ++stage)
+      pDevice->uavs_dirty[stage] = true;
+}
+
+
 void APIENTRY
 DestroyUnorderedAccessView(
    D3D10DDI_HDEVICE hDevice,
@@ -2169,14 +2288,14 @@ DestroyUnorderedAccessView(
    if (!pUAV)
       return;
 
-   for (unsigned i = 0; i < 8; ++i) {
-      if (pDevice->ps_uavs[i] == pUAV) {
-         pDevice->ps_uavs[i] = NULL;
-         pDevice->ps_uavs_dirty = true;
+   for (unsigned i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {
+      if (pDevice->graphics_uavs[i] == pUAV) {
+         pDevice->graphics_uavs[i] = NULL;
+         MarkUnorderedAccessViewsDirty(pDevice, false);
       }
-      if (pDevice->cs_uavs[i] == pUAV) {
-         pDevice->cs_uavs[i] = NULL;
-         pDevice->cs_uavs_dirty = true;
+      if (pDevice->compute_uavs[i] == pUAV) {
+         pDevice->compute_uavs[i] = NULL;
+         MarkUnorderedAccessViewsDirty(pDevice, true);
       }
    }
 
@@ -2257,6 +2376,22 @@ clear_uav_packed(Device *pDevice, UnorderedAccessView *pUAV, const void *packed,
       box.width = u_minify(res->width0, level);
       box.height = u_minify(res->height0, level);
       box.depth = pUAV->image.u.tex.last_layer - pUAV->image.u.tex.first_layer + 1;
+      /* A clear in the format of the texture would lose the bits that it does not name. */
+      if (res->format == PIPE_FORMAT_B8G8R8X8_UNORM) {
+         struct pipe_transfer *transfer;
+         union util_color word;
+         assert(elem_size == sizeof(uint32_t));
+         uint8_t *map = (uint8_t *)pipe->texture_map(pipe, res, level, PIPE_MAP_WRITE,
+                                                     &box, &transfer);
+         if (map) {
+            memcpy(&word, packed, sizeof(uint32_t));
+            util_fill_box(map, PIPE_FORMAT_R32_UINT, transfer->stride,
+                          transfer->layer_stride, 0, 0, 0,
+                          box.width, box.height, box.depth, &word);
+            pipe->texture_unmap(pipe, transfer);
+         }
+         return;
+      }
       pipe->clear_texture(pipe, res, level, &box, packed);
    }
 }
@@ -2271,6 +2406,8 @@ ClearUnorderedAccessViewUint(
    Device *pDevice = CastDevice(hDevice);
    UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
    if (!pUAV || !pUAV->image.resource || !Values)
+      return;
+   if (!CheckPredicate(pDevice))
       return;
 
    uint32_t packed[4];
@@ -2290,6 +2427,8 @@ ClearUnorderedAccessViewFloat(
    UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
    if (!pUAV || !pUAV->image.resource || !Values)
       return;
+   if (!CheckPredicate(pDevice))
+      return;
 
    union pipe_color_union color = {};
    color.f[0] = Values[0];
@@ -2304,17 +2443,45 @@ ClearUnorderedAccessViewFloat(
 }
 
 
+void
+ClearUnorderedAccessViewRects(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   const FLOAT Values[4],
+   const D3D10_DDI_RECT *pRects,
+   UINT NumRects)
+{
+   struct pipe_context *pipe = CastDevice(hDevice)->pipe;
+   UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
+   const struct pipe_image_view *view = &pUAV->image;
+
+   if (!view->resource)
+      return;
+   if (!CheckPredicate(CastDevice(hDevice)))
+      return;
+   if (view->resource->target == PIPE_BUFFER)
+      ClearBufferRects(pipe, view->resource, view->format, view->u.buf.offset,
+                       view->u.buf.size / util_format_get_blocksize(view->format),
+                       Values, pRects, NumRects);
+   else
+      ClearTextureRects(pipe, view, Values, pRects, NumRects);
+}
+
+
 static void
 update_uav_slots(Device *pDevice,
-                 UnorderedAccessView *slots[8],
-                 bool *dirty_flag,
+                 bool compute,
                  UINT StartSlot,
                  UINT NumViews,
                  const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
                  const UINT *pUAVInitialCounts)
 {
    struct pipe_context *pipe = pDevice->pipe;
-   for (UINT i = 0; i < NumViews && (StartSlot + i) < 8u; ++i) {
+   UnorderedAccessView **slots = compute ? pDevice->compute_uavs : pDevice->graphics_uavs;
+
+   assert(StartSlot <= D3D11_1_UAV_SLOT_COUNT);
+   assert(NumViews <= D3D11_1_UAV_SLOT_COUNT - StartSlot);
+   for (UINT i = 0; i < NumViews; ++i) {
       UnorderedAccessView *uav = phUnorderedAccessView
          ? CastUnorderedAccessView(phUnorderedAccessView[i]) : NULL;
       slots[StartSlot + i] = uav;
@@ -2323,20 +2490,20 @@ update_uav_slots(Device *pDevice,
          pipe_buffer_write(pipe, uav->counter_buffer, 0, sizeof(init_val), &init_val);
       }
    }
-   *dirty_flag = true;
+   MarkUnorderedAccessViewsDirty(pDevice, compute);
 }
 
 
 void
-SetPsUnorderedAccessViews(
+SetGraphicsUnorderedAccessViews(
    Device *pDevice,
    UINT StartSlot,
    UINT NumViews,
    const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
    const UINT *pUAVInitialCounts)
 {
-   update_uav_slots(pDevice, pDevice->ps_uavs, &pDevice->ps_uavs_dirty,
-                    StartSlot, NumViews, phUnorderedAccessView, pUAVInitialCounts);
+   memset(pDevice->graphics_uavs, 0, sizeof(pDevice->graphics_uavs));
+   update_uav_slots(pDevice, false, StartSlot, NumViews, phUnorderedAccessView, pUAVInitialCounts);
 }
 
 
@@ -2348,39 +2515,61 @@ CsSetUnorderedAccessViews(
    const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
    const UINT *pUAVInitialCounts)
 {
-   Device *pDevice = CastDevice(hDevice);
-   update_uav_slots(pDevice, pDevice->cs_uavs, &pDevice->cs_uavs_dirty,
-                    StartSlot, NumViews, phUnorderedAccessView, pUAVInitialCounts);
+   update_uav_slots(CastDevice(hDevice), true, StartSlot, NumViews, phUnorderedAccessView, pUAVInitialCounts);
 }
 
 
 void
-ResolveStageUnorderedAccessViews(Device *pDevice, mesa_shader_stage stage)
+ResolveUnorderedAccessViews(Device *pDevice, mesa_shader_stage stage, const Shader *pShader)
 {
+   if (!pDevice->uavs_dirty[stage])
+      return;
+   pDevice->uavs_dirty[stage] = false;
+
    struct pipe_context *pipe = pDevice->pipe;
-   if (!pipe->set_shader_images)
-      return;
+   UnorderedAccessView **views = stage == MESA_SHADER_COMPUTE ? pDevice->compute_uavs : pDevice->graphics_uavs;
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
+   struct pipe_shader_buffer buffers[PIPE_MAX_SHADER_BUFFERS];
+   unsigned num_images = 0, num_buffers = 0;
 
-   bool *dirty = (stage == MESA_SHADER_COMPUTE) ? &pDevice->cs_uavs_dirty : &pDevice->ps_uavs_dirty;
-   if (!*dirty)
-      return;
+   if (pShader) {
+      const struct Shader_uav_map *uavs = &pShader->uavs;
+      const unsigned max_buffers = MIN2(pipe->screen->shader_caps[stage].max_shader_buffers, PIPE_MAX_SHADER_BUFFERS);
 
-   UnorderedAccessView **slots = (stage == MESA_SHADER_COMPUTE) ? pDevice->cs_uavs : pDevice->ps_uavs;
-   struct pipe_image_view images[16];
-   memset(images, 0, sizeof(images));
-
-   for (unsigned i = 0; i < 8u; ++i) {
-      if (slots[i] && slots[i]->image.resource) {
-         images[i] = slots[i]->image;
-         if (slots[i]->counter_buffer)
-            images[8u + i] = slots[i]->counter_image;
+      assert(uavs->count <= ARRAY_SIZE(images));
+      for (unsigned i = 0; i < uavs->count; ++i) {
+         const UnorderedAccessView *uav = views[uavs->slots[i]];
+         if (uav)
+            images[num_images++] = uav->image;
+         else
+            memset(&images[num_images++], 0, sizeof(images[0]));
+      }
+      for (unsigned i = 0; i < uavs->counter_count; ++i) {
+         const UnorderedAccessView *uav = views[uavs->counters[i]];
+         if (num_buffers < max_buffers) {
+            struct pipe_shader_buffer *buffer = &buffers[num_buffers++];
+            buffer->buffer = uav ? uav->counter_buffer : NULL;
+            buffer->buffer_offset = 0;
+            buffer->buffer_size = buffer->buffer ? sizeof(uint32_t) : 0;
+         } else {
+            assert(num_images < ARRAY_SIZE(images));
+            if (uav)
+               images[num_images++] = uav->counter_image;
+            else
+               memset(&images[num_images++], 0, sizeof(images[0]));
+         }
       }
    }
 
-   const unsigned max_imgs = MIN2(pipe->screen->shader_caps[stage].max_shader_images, 16u);
-   if (max_imgs)
-      pipe->set_shader_images(pipe, stage, 0, max_imgs, 0, images);
-   *dirty = false;
+   const unsigned old_images = pDevice->bound_images[stage], old_buffers = pDevice->bound_counters[stage];
+   if (num_images || old_images)
+      pipe->set_shader_images(pipe, stage, 0, num_images, old_images > num_images ? old_images - num_images : 0, images);
+   if (num_buffers)
+      pipe->set_shader_buffers(pipe, stage, 0, num_buffers, buffers, BITFIELD_MASK(num_buffers));
+   if (old_buffers > num_buffers)
+      pipe->set_shader_buffers(pipe, stage, num_buffers, old_buffers - num_buffers, NULL, 0);
+   pDevice->bound_images[stage] = num_images;
+   pDevice->bound_counters[stage] = num_buffers;
 }
 
 
@@ -2396,6 +2585,8 @@ CopyStructureCount(
    struct pipe_resource *dst = CastPipeResource(hDstBuffer);
    UnorderedAccessView *uav = CastUnorderedAccessView(hSrcView);
    if (!dst || !uav || !uav->counter_buffer)
+      return;
+   if (!CheckPredicate(pDevice))
       return;
 
    struct pipe_box box = {};

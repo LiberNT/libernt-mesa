@@ -391,6 +391,26 @@ lp_build_coord_mirror(struct lp_build_sample_context *bld,
 
 
 /**
+ * Mirrors a texel position within [0, 2 * length) into [0, length).
+ */
+static LLVMValueRef
+lp_build_coord_fold(struct lp_build_sample_context *bld,
+                    LLVMValueRef icoord,
+                    LLVMValueRef length)
+{
+   struct lp_build_context *int_coord_bld = &bld->int_coord_bld;
+   struct lp_build_context uint_coord_bld = *int_coord_bld;
+   LLVMValueRef last = lp_build_sub(int_coord_bld,
+                                    lp_build_add(int_coord_bld, length, length),
+                                    int_coord_bld->one);
+
+   uint_coord_bld.type.sign = false;
+   return lp_build_min(&uint_coord_bld, icoord,
+                       lp_build_sub(int_coord_bld, last, icoord));
+}
+
+
+/**
  * Helper to compute the first coord and the weight for
  * linear wrap repeat npot textures
  */
@@ -474,14 +494,11 @@ lp_build_sample_wrap_linear(struct lp_build_sample_context *bld,
          coord1 = LLVMBuildAnd(builder, coord1, length_minus_one, "");
       } else {
          LLVMValueRef mask;
-         if (offset) {
-            offset = lp_build_int_to_float(coord_bld, offset);
-            offset = lp_build_div(coord_bld, offset, length_f);
-            coord = lp_build_add(coord_bld, coord, offset);
-         }
          lp_build_coord_repeat_npot_linear(bld, coord,
                                            length, length_f,
                                            &coord0, &weight);
+         if (offset)
+            coord0 = lp_build_coord_offset_wrap(bld, coord0, offset, length_f);
          mask = lp_build_compare(int_coord_bld->gallivm, int_coord_bld->type,
                                  PIPE_FUNC_NOTEQUAL, coord0, length_minus_one);
          coord1 = LLVMBuildAnd(builder,
@@ -585,11 +602,21 @@ lp_build_sample_wrap_linear(struct lp_build_sample_context *bld,
 
    case PIPE_TEX_WRAP_MIRROR_REPEAT:
       if (offset) {
-         offset = lp_build_int_to_float(coord_bld, offset);
-         offset = lp_build_div(coord_bld, offset, length_f);
-         coord = lp_build_add(coord_bld, coord, offset);
-      }
-      if (!is_gather) {
+         LLVMValueRef period_f = lp_build_add(coord_bld, length_f, length_f);
+
+         coord = lp_build_coord_mirror(bld, coord, false);
+         coord = lp_build_mul(coord_bld, coord, length_f);
+         coord = lp_build_sub(coord_bld, coord, half);
+         lp_build_ifloor_fract(coord_bld, coord, &coord0, &weight);
+         coord1 = lp_build_add(int_coord_bld, coord0, int_coord_bld->one);
+         coord0 = lp_build_coord_offset_wrap(bld, coord0, offset, period_f);
+         coord1 = lp_build_coord_offset_wrap(bld, coord1, offset, period_f);
+         coord0 = lp_build_coord_fold(bld, coord0, length);
+         coord1 = lp_build_coord_fold(bld, coord1, length);
+         /* NaNs leave any position */
+         coord0 = lp_build_clamp(int_coord_bld, coord0, int_coord_bld->zero, length_minus_one);
+         coord1 = lp_build_clamp(int_coord_bld, coord1, int_coord_bld->zero, length_minus_one);
+      } else if (!is_gather) {
          /* compute mirror function */
          coord = lp_build_coord_mirror(bld, coord, true);
 
@@ -827,15 +854,12 @@ lp_build_sample_wrap_nearest(struct lp_build_sample_context *bld,
          }
          icoord = LLVMBuildAnd(builder, icoord, length_minus_one, "");
       } else {
-          if (offset) {
-             offset = lp_build_int_to_float(coord_bld, offset);
-             offset = lp_build_div(coord_bld, offset, length_f);
-             coord = lp_build_add(coord_bld, coord, offset);
-          }
           /* take fraction, unnormalize */
           coord = lp_build_fract_safe(coord_bld, coord);
           coord = lp_build_mul(coord_bld, coord, length_f);
           icoord = lp_build_itrunc(coord_bld, coord);
+          if (offset)
+             icoord = lp_build_coord_offset_wrap(bld, icoord, offset, length_f);
       }
       break;
 
@@ -872,23 +896,31 @@ lp_build_sample_wrap_nearest(struct lp_build_sample_context *bld,
       break;
 
    case PIPE_TEX_WRAP_MIRROR_REPEAT:
-      if (offset) {
-         offset = lp_build_int_to_float(coord_bld, offset);
-         offset = lp_build_div(coord_bld, offset, length_f);
-         coord = lp_build_add(coord_bld, coord, offset);
+      {
+         struct lp_build_context uint_coord_bld = *int_coord_bld;
+
+         /* compute mirror function, negative in the mirrored sections */
+         coord = lp_build_coord_mirror(bld, coord, false);
+
+         /* scale coord to length */
+         assert(bld->static_sampler_state->normalized_coords);
+         coord = lp_build_mul(coord_bld, coord, length_f);
+         icoord = lp_build_ifloor(coord_bld, coord);
+         if (offset) {
+            icoord = lp_build_coord_offset_wrap(bld, icoord, offset,
+                                                lp_build_add(coord_bld, length_f, length_f));
+            icoord = lp_build_coord_fold(bld, icoord, length);
+         } else {
+            /* ones complement for neg numbers (mirror(negX) = X - 1)  */
+            LLVMValueRef is_neg = lp_build_cmp(int_coord_bld, PIPE_FUNC_LESS,
+                                               icoord, int_coord_bld->zero);
+            icoord = lp_build_xor(int_coord_bld, icoord, is_neg);
+         }
+
+         /* clamp to [0, length - 1], whatever a NaN left */
+         uint_coord_bld.type.sign = false;
+         icoord = lp_build_min(&uint_coord_bld, icoord, length_minus_one);
       }
-      /* compute mirror function */
-      coord = lp_build_coord_mirror(bld, coord, true);
-
-      /* scale coord to length */
-      assert(bld->static_sampler_state->normalized_coords);
-      coord = lp_build_mul(coord_bld, coord, length_f);
-
-      /* itrunc == ifloor here */
-      icoord = lp_build_itrunc(coord_bld, coord);
-
-      /* clamp to [0, length - 1] */
-      icoord = lp_build_min(int_coord_bld, icoord, length_minus_one);
       break;
 
    case PIPE_TEX_WRAP_MIRROR_CLAMP:
@@ -901,10 +933,11 @@ lp_build_sample_wrap_nearest(struct lp_build_sample_context *bld,
          offset = lp_build_int_to_float(coord_bld, offset);
          coord = lp_build_add(coord_bld, coord, offset);
       }
-      coord = lp_build_abs(coord_bld, coord);
-
-      /* itrunc == ifloor here */
-      icoord = lp_build_itrunc(coord_bld, coord);
+      icoord = lp_build_ifloor(coord_bld, coord);
+      /* ones complement for neg numbers (mirror(negX) = X - 1)  */
+      icoord = lp_build_xor(int_coord_bld, icoord,
+                            lp_build_cmp(int_coord_bld, PIPE_FUNC_LESS,
+                                         icoord, int_coord_bld->zero));
       /*
        * Use unsigned min due to possible undef values (NaNs, overflow)
        */
@@ -3229,6 +3262,82 @@ lp_build_texel_type(struct lp_type texel_type,
 
 
 /**
+ * Whether the minimum LOD of the view leaves none of its levels.
+ */
+static LLVMValueRef
+lp_build_view_min_lod_empty(struct lp_build_sample_context *bld,
+                            unsigned texture_unit,
+                            LLVMValueRef view_min_lod)
+{
+   struct gallivm_state *gallivm = bld->gallivm;
+   LLVMValueRef levels = bld->int_bld.zero;
+
+   if (!bld->fetch_ms) {
+      levels = lp_build_sub(&bld->int_bld,
+                            get_last_level(gallivm, bld->resources_type,
+                                           bld->resources_ptr, texture_unit, NULL,
+                                           bld->static_texture_state,
+                                           bld->dynamic_state),
+                            get_first_level(gallivm, bld->resources_type,
+                                            bld->resources_ptr, texture_unit, NULL,
+                                            bld->static_texture_state,
+                                            bld->dynamic_state));
+   }
+   return LLVMBuildFCmp(gallivm->builder, LLVMRealOGT, view_min_lod,
+                        lp_build_int_to_float(&bld->float_bld, levels),
+                        "view_min_lod_empty");
+}
+
+
+/**
+ * Returns the out of bounds value where the minimum LOD of the view clamps
+ * away everything the operation could read. Gathers only read level 0.
+ */
+static void
+lp_build_view_min_lod_bounds(struct lp_build_sample_context *bld,
+                             unsigned texture_unit,
+                             enum lp_sampler_op_type op_type,
+                             const LLVMValueRef *coords,
+                             LLVMValueRef texel_out[4])
+{
+   struct gallivm_state *gallivm = bld->gallivm;
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMValueRef view_min_lod =
+      bld->dynamic_state->view_min_lod(gallivm, bld->resources_type,
+                                       bld->resources_ptr, texture_unit, NULL);
+   LLVMValueRef outside = lp_build_view_min_lod_empty(bld, texture_unit, view_min_lod);
+   LLVMValueRef oob[4] = {
+      bld->texel_bld.zero,
+      bld->texel_bld.zero,
+      bld->texel_bld.zero,
+      bld->texel_bld.zero,
+   };
+
+   if (op_type == LP_SAMPLER_OP_GATHER) {
+      LLVMValueRef below =
+         LLVMBuildFCmp(builder, LLVMRealOGE, view_min_lod,
+                       lp_build_const_float(gallivm, 1.0f), "gather_below_view_min_lod");
+      outside = LLVMBuildOr(builder, outside, below, "");
+   }
+
+   if (bld->static_sampler_state->compare_mode != PIPE_TEX_COMPARE_NONE &&
+       op_type != LP_SAMPLER_OP_FETCH) {
+      LLVMValueRef cmpval = lp_build_sample_comparefunc(bld, coords[4], bld->texel_bld.zero);
+
+      oob[0] = lp_build_select(&bld->texel_bld, cmpval, bld->texel_bld.one, bld->texel_bld.zero);
+      oob[1] = oob[2] = oob[3] = oob[0];
+   } else {
+      lp_build_format_swizzle_soa(bld->format_desc, &bld->texel_bld, oob, oob);
+      if (op_type == LP_SAMPLER_OP_GATHER)
+         oob[0] = oob[1] = oob[2] = oob[3] = oob[bld->gather_comp];
+   }
+
+   for (unsigned chan = 0; chan < 4; chan++)
+      texel_out[chan] = LLVMBuildSelect(builder, outside, oob[chan], texel_out[chan], "");
+}
+
+
+/**
  * Build the actual texture sampling code.
  * 'texel' will return a vector of four LLVMValueRefs corresponding to
  * R, G, B, A.
@@ -3378,6 +3487,7 @@ lp_build_sample_soa_code(struct gallivm_state *gallivm,
       derived_sampler_state.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
       derived_sampler_state.min_img_filter = PIPE_TEX_FILTER_LINEAR;
       derived_sampler_state.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+      derived_sampler_state.aniso = 0;
    }
 
    const enum pipe_tex_mipfilter mip_filter =
@@ -3710,6 +3820,14 @@ lp_build_sample_soa_code(struct gallivm_state *gallivm,
                              &ilevel0, &ilevel1, &aniso_values);
 
       if (op_is_lodq) {
+         if (static_texture_state->apply_view_min_lod && dynamic_state->view_min_lod) {
+            LLVMValueRef view_min_lod =
+               dynamic_state->view_min_lod(gallivm, resources_type, resources_ptr,
+                                           texture_index, NULL);
+            lod_fpart = LLVMBuildSelect(builder,
+                                        lp_build_view_min_lod_empty(&bld, texture_index, view_min_lod),
+                                        bld.lodf_bld.zero, lod_fpart, "");
+         }
          texel_out[0] = lod_fpart;
          texel_out[1] = lod;
          texel_out[2] = texel_out[3] = bld.coord_bld.zero;
@@ -3916,40 +4034,10 @@ lp_build_sample_soa_code(struct gallivm_state *gallivm,
             texel_out[j] = lp_build_concat(gallivm, texelouttmp[j], type4, num_quads);
          }
       }
-
-      /*
-       * VK_EXT_image_view_min_lod for gather: textureGather always reads the
-       * view's base level. When the integer minLod clamp is above it,
-       * that level is below the accessible LOD range and the gather reads
-       * as zero (robustImageAccess2).
-       *
-       * This zeroes the final gathered result, which is a shortcut that is
-       * only correct for a plain gather of a colour component. It is wrong in
-       * two cases that would need the out-of-bounds value to be applied where
-       * the texels are actually fetched (lp_build_sample_image_linear()):
-       * - depth-comparison gather where the result should be compare(ref, 0),
-       * - an actual out-of-bounds read returns 1 for the alpha component, so
-       *   gathering the alpha component should yield 1 rather than 0.
-       * Neither is exercised by the current CTS coverage. Fixing them properly
-       * means plumbing the out-of-bounds value down to the fetch.
-       */
-      if (op_is_gather &&
-          static_texture_state->apply_view_min_lod &&
-          dynamic_state->view_min_lod) {
-         LLVMValueRef vml =
-            dynamic_state->view_min_lod(gallivm, resources_type, resources_ptr,
-                                        texture_index, NULL);
-         LLVMValueRef below =
-            LLVMBuildFCmp(builder, LLVMRealOGE, vml,
-                          lp_build_const_float(gallivm, 1.0f),
-                          "gather_below_view_min_lod");
-         for (unsigned j = 0; j < 4; j++) {
-            texel_out[j] = LLVMBuildSelect(builder, below,
-                                           LLVMConstNull(LLVMTypeOf(texel_out[j])),
-                                           texel_out[j], "");
-         }
-      }
    }
+
+   if (static_texture_state->apply_view_min_lod && dynamic_state->view_min_lod)
+      lp_build_view_min_lod_bounds(&bld, texture_index, op_type, coords, texel_out);
 
    if (target != PIPE_BUFFER && op_type != LP_SAMPLER_OP_GATHER) {
       apply_sampler_swizzle(&bld, texel_out);
@@ -4979,24 +5067,23 @@ lp_build_sample_array_init_soa(struct lp_build_sample_array_switch *switch_info,
                            struct gallivm_state *gallivm,
                            const struct lp_sampler_params *params,
                            LLVMValueRef idx,
-                           unsigned base, unsigned range)
+                           unsigned num_cases)
 {
    switch_info->gallivm = gallivm;
    switch_info->params = *params;
-   switch_info->base = base;
-   switch_info->range = range;
 
    /* for generating the switch functions we don't want the texture index
     * offset
     */
    switch_info->params.texture_index_offset = 0;
+   switch_info->params.sampler_index_offset = 0;
 
    LLVMBasicBlockRef initial_block = LLVMGetInsertBlock(gallivm->builder);
    switch_info->merge_ref = lp_build_insert_new_block(gallivm, "texmerge");
 
    switch_info->switch_ref = LLVMBuildSwitch(gallivm->builder, idx,
                                              switch_info->merge_ref,
-                                             range - base);
+                                             num_cases);
 
    LLVMTypeRef val_type[4];
    val_type[0] = val_type[1] = val_type[2] = val_type[3] =
@@ -5005,12 +5092,12 @@ lp_build_sample_array_init_soa(struct lp_build_sample_array_switch *switch_info,
    LLVMTypeRef ret_type =
       LLVMStructTypeInContext(gallivm->context, val_type, 4, 0);
 
-   LLVMValueRef undef_val = LLVMGetUndef(ret_type);
+   LLVMValueRef zero_val = LLVMConstNull(ret_type);
 
    LLVMPositionBuilderAtEnd(gallivm->builder, switch_info->merge_ref);
 
    switch_info->phi = LLVMBuildPhi(gallivm->builder, ret_type, "");
-   LLVMAddIncoming(switch_info->phi, &undef_val, &initial_block, 1);
+   LLVMAddIncoming(switch_info->phi, &zero_val, &initial_block, 1);
 }
 
 
@@ -5022,7 +5109,9 @@ lp_build_sample_array_init_soa(struct lp_build_sample_array_switch *switch_info,
  */
 void
 lp_build_sample_array_case_soa(struct lp_build_sample_array_switch *switch_info,
-                           int idx,
+                           unsigned idx,
+                           unsigned texture_index,
+                           unsigned sampler_index,
                            const struct lp_static_texture_state *static_texture_state,
                            const struct lp_static_sampler_state *static_sampler_state,
                            struct lp_sampler_dynamic_state *dynamic_texture_state)
@@ -5038,7 +5127,8 @@ lp_build_sample_array_case_soa(struct lp_build_sample_array_switch *switch_info,
    LLVMValueRef tex_ret;
    lp_build_sample_soa_func(gallivm, static_texture_state,
                             static_sampler_state, dynamic_texture_state,
-                            &switch_info->params, idx, idx, &tex_ret);
+                            &switch_info->params, texture_index, sampler_index,
+                            &tex_ret);
 
    LLVMAddIncoming(switch_info->phi, &tex_ret, &this_block, 1);
    LLVMBuildBr(gallivm->builder, switch_info->merge_ref);
@@ -5089,13 +5179,13 @@ lp_build_image_op_switch_soa(struct lp_build_img_op_array_switch *switch_info,
 
    if (params->img_op != LP_IMG_STORE) {
       LLVMTypeRef ret_type = lp_build_vec_type(gallivm, params->type);
-      LLVMValueRef undef_val = LLVMGetUndef(ret_type);
+      LLVMValueRef zero_val = LLVMConstNull(ret_type);
 
       LLVMPositionBuilderAtEnd(gallivm->builder, switch_info->merge_ref);
 
       for (unsigned i = 0; i < ((params->img_op == LP_IMG_LOAD) ? 4 : 1); i++) {
          switch_info->phi[i] = LLVMBuildPhi(gallivm->builder, ret_type, "");
-         LLVMAddIncoming(switch_info->phi[i], &undef_val, &initial_block, 1);
+         LLVMAddIncoming(switch_info->phi[i], &zero_val, &initial_block, 1);
       }
    }
 }

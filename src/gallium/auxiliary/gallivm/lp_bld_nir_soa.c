@@ -113,6 +113,10 @@ lp_nir_instr_src_divergent(nir_instr *instr, uint32_t src_index)
       case nir_intrinsic_bindless_image_atomic_swap:
          return src_index != 0;
 
+      case nir_intrinsic_image_size:
+      case nir_intrinsic_image_samples:
+         return src_index == 0 ? false : nir_src_is_divergent(&intr->src[src_index]);
+
       case nir_intrinsic_store_ssbo:
          /* The data source should be divergent if the descriptor/offset are divergent.
           * The offset source should be divergent if the descriptor is divergent.
@@ -139,6 +143,8 @@ lp_nir_instr_src_divergent(nir_instr *instr, uint32_t src_index)
       switch (tex->src[src_index].src_type) {
       case nir_tex_src_texture_handle:
       case nir_tex_src_sampler_handle:
+      case nir_tex_src_texture_offset:
+      case nir_tex_src_sampler_offset:
          return false;
       default:
          return true;
@@ -225,6 +231,7 @@ struct lp_build_nir_soa_context
    unsigned scratch_size;
 
    const struct lp_build_coro_suspend_info *coro;
+   bool flush_single_denorms;
 
    const struct lp_build_sampler_soa *sampler;
    const struct lp_build_image_soa *image;
@@ -1712,6 +1719,8 @@ static void emit_image_op(struct lp_build_nir_soa_context *bld,
    params->exec_mask = mask_vec(bld);
    params->exec_mask_nz = lp_exec_mask_is_nz(bld);
 
+   assert(!lp_value_is_divergent(params->image_index_offset));
+
    bld->image->emit_op(bld->image,
                        bld->base.gallivm,
                        params);
@@ -1724,6 +1733,8 @@ static void emit_image_size(struct lp_build_nir_soa_context *bld,
    params->int_type = bld->int_bld.type;
    params->resources_type = bld->resources_type;
    params->resources_ptr = bld->resources_ptr;
+
+   assert(!lp_value_is_divergent(params->texture_unit_offset));
 
    bld->image->emit_size_query(bld->image,
                                bld->base.gallivm,
@@ -1771,9 +1782,6 @@ static void emit_var_decl(struct lp_build_nir_soa_context *bld,
 static void emit_tex(struct lp_build_nir_soa_context *bld,
                      struct lp_sampler_params *params)
 {
-   struct gallivm_state *gallivm = bld->base.gallivm;
-
-   params->type = bld->base.type;
    params->resources_type = bld->resources_type;
    params->resources_ptr = bld->resources_ptr;
    params->thread_data_type = bld->thread_data_type;
@@ -1781,58 +1789,8 @@ static void emit_tex(struct lp_build_nir_soa_context *bld,
    params->exec_mask = mask_vec(bld);
    params->exec_mask_nz = lp_exec_mask_is_nz(bld);
 
-   if (params->texture_index_offset && bld->shader->info.stage != MESA_SHADER_FRAGMENT) {
-      /* this is horrible but this can be dynamic */
-      LLVMValueRef coords[5];
-      LLVMValueRef *orig_texel_ptr;
-      struct lp_build_context *uint_bld = &bld->uint_bld;
-      LLVMValueRef result[4] = { LLVMGetUndef(bld->base.vec_type),
-                                 LLVMGetUndef(bld->base.vec_type),
-                                 LLVMGetUndef(bld->base.vec_type),
-                                 LLVMGetUndef(bld->base.vec_type) };
-      LLVMValueRef texel[4], orig_offset, orig_lod;
-      unsigned i;
-      orig_texel_ptr = params->texel;
-      orig_lod = params->lod;
-      for (i = 0; i < 5; i++) {
-         coords[i] = params->coords[i];
-      }
-      orig_offset = params->texture_index_offset;
-
-      for (unsigned v = 0; v < uint_bld->type.length; v++) {
-         LLVMValueRef idx = lp_build_const_int32(gallivm, v);
-         LLVMValueRef new_coords[5];
-         for (i = 0; i < 5; i++) {
-            new_coords[i] = LLVMBuildExtractElement(gallivm->builder,
-                                                    coords[i], idx, "");
-         }
-         params->coords = new_coords;
-         params->texture_index_offset = LLVMBuildExtractElement(gallivm->builder,
-                                                                orig_offset,
-                                                                idx, "");
-         params->type = lp_elem_type(bld->base.type);
-
-         if (orig_lod)
-            params->lod = LLVMBuildExtractElement(gallivm->builder, orig_lod, idx, "");
-         params->texel = texel;
-         bld->sampler->emit_tex_sample(bld->sampler,
-                                       gallivm,
-                                       params);
-
-         for (i = 0; i < 4; i++) {
-            result[i] = LLVMBuildInsertElement(gallivm->builder, result[i], texel[i], idx, "");
-         }
-      }
-      for (i = 0; i < 4; i++) {
-         orig_texel_ptr[i] = result[i];
-      }
-      return;
-   }
-
-   if (params->texture_index_offset) {
-      params->texture_index_offset = LLVMBuildExtractElement(gallivm->builder, params->texture_index_offset,
-                                                             first_active_invocation(bld, true), "");
-   }
+   assert(!lp_value_is_divergent(params->texture_index_offset));
+   assert(!lp_value_is_divergent(params->sampler_index_offset));
 
    params->type = bld->base.type;
    bld->sampler->emit_tex_sample(bld->sampler,
@@ -1846,10 +1804,8 @@ static void emit_tex_size(struct lp_build_nir_soa_context *bld,
    params->int_type = bld->int_bld.type;
    params->resources_type = bld->resources_type;
    params->resources_ptr = bld->resources_ptr;
-   if (params->texture_unit_offset)
-      params->texture_unit_offset = LLVMBuildExtractElement(bld->base.gallivm->builder,
-                                                            params->texture_unit_offset,
-                                                            lp_build_const_int32(bld->base.gallivm, 0), "");
+
+   assert(!lp_value_is_divergent(params->texture_unit_offset));
 
    params->exec_mask = mask_vec(bld);
    params->exec_mask_nz = lp_exec_mask_is_nz(bld);
@@ -1962,6 +1918,10 @@ static void emit_sysval_intrin(struct lp_build_nir_soa_context *bld,
       break;
    case nir_intrinsic_load_sample_mask_in:
       result[0] = bld->system_values.sample_mask_in;
+      break;
+   case nir_intrinsic_load_rasterization_samples_amd:
+      assert(bld->system_values.rasterization_samples);
+      result[0] = bld->system_values.rasterization_samples;
       break;
    case nir_intrinsic_load_view_index:
       result[0] = bld->system_values.view_index;
@@ -3666,6 +3626,60 @@ do_alu_action(struct lp_build_nir_soa_context *bld,
    return result;
 }
 
+static bool
+alu_flushes_single_denorms(const nir_alu_instr *instr)
+{
+   switch (instr->op) {
+   case nir_op_mov:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_f2f32:
+   case nir_op_f2f64:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
+src_is_flushed_single(const nir_alu_src *src)
+{
+   const nir_alu_instr *parent = nir_src_as_alu(src->src);
+
+   return parent && parent->def.bit_size == 32 &&
+          nir_alu_type_get_base_type(nir_op_infos[parent->op].output_type) == nir_type_float &&
+          alu_flushes_single_denorms(parent);
+}
+
+static LLVMValueRef
+flush_single_denorms(struct lp_build_nir_soa_context *bld, LLVMValueRef value)
+{
+   struct gallivm_state *gallivm = bld->base.gallivm;
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMTypeRef float_type = LLVMTypeOf(value);
+   bool is_vector = LLVMGetTypeKind(float_type) == LLVMVectorTypeKind;
+   LLVMTypeRef int_type = is_vector ? bld->uint_bld.vec_type : bld->uint_bld.elem_type;
+   LLVMValueRef magnitude_mask, sign_mask, smallest;
+
+   assert(LLVMGetTypeKind(is_vector ? LLVMGetElementType(float_type) : float_type) == LLVMFloatTypeKind);
+   if (is_vector) {
+      magnitude_mask = lp_build_const_int_vec(gallivm, bld->uint_bld.type, 0x7fffffff);
+      sign_mask = lp_build_const_int_vec(gallivm, bld->uint_bld.type, 0x80000000);
+      smallest = lp_build_const_int_vec(gallivm, bld->uint_bld.type, 0x00800000);
+   } else {
+      magnitude_mask = lp_build_const_int32(gallivm, 0x7fffffff);
+      sign_mask = lp_build_const_int32(gallivm, 0x80000000);
+      smallest = lp_build_const_int32(gallivm, 0x00800000);
+   }
+
+   LLVMValueRef bits = LLVMBuildBitCast(builder, value, int_type, "");
+   LLVMValueRef denorm = LLVMBuildICmp(builder, LLVMIntULT,
+                                       LLVMBuildAnd(builder, bits, magnitude_mask, ""),
+                                       smallest, "");
+   bits = LLVMBuildSelect(builder, denorm, LLVMBuildAnd(builder, bits, sign_mask, ""), bits, "");
+   return LLVMBuildBitCast(builder, bits, float_type, "");
+}
+
 static void
 visit_alu(struct lp_build_nir_soa_context *bld,
           nir_alu_instr *instr)
@@ -3674,6 +3688,7 @@ visit_alu(struct lp_build_nir_soa_context *bld,
    LLVMValueRef src[NIR_MAX_VEC_COMPONENTS];
    unsigned src_bit_size[NIR_MAX_VEC_COMPONENTS];
    const unsigned num_components = instr->def.num_components;
+   const bool flush_denorms = bld->flush_single_denorms && alu_flushes_single_denorms(instr);
 
    struct lp_type half_type = bld->half_bld.type;
    struct lp_type scalar_half_type = bld->scalar_half_bld.type;
@@ -3736,11 +3751,18 @@ visit_alu(struct lp_build_nir_soa_context *bld,
             src_chan[i] = cast_type(bld, src_chan[i],
                                     nir_alu_type_get_base_type(nir_op_infos[instr->op].input_types[i]),
                                     src_bit_size[i]);
+            if (flush_denorms && src_bit_size[i] == 32 &&
+                nir_alu_type_get_base_type(nir_op_infos[instr->op].input_types[i]) == nir_type_float &&
+                !src_is_flushed_single(&instr->src[i]))
+               src_chan[i] = flush_single_denorms(bld, src_chan[i]);
          }
          result[c] = do_alu_action(bld, instr, src_bit_size, src_chan);
          result[c] = cast_type(bld, result[c],
                                nir_alu_type_get_base_type(nir_op_infos[instr->op].output_type),
                                instr->def.bit_size);
+         if (flush_denorms && instr->def.bit_size == 32 &&
+             nir_alu_type_get_base_type(nir_op_infos[instr->op].output_type) == nir_type_float)
+            result[c] = flush_single_denorms(bld, result[c]);
       }
    }
    assign_ssa_dest(bld, &instr->def, result);
@@ -4266,7 +4288,7 @@ img_params_init_resource(struct lp_build_nir_soa_context *bld, struct lp_img_par
       if (nir_src_is_const(*src))
          params->image_index = nir_src_as_int(*src);
       else
-         params->image_index_offset = get_src(bld, src, 0);
+         params->image_index_offset = cast_type(bld, get_src(bld, src, 0), nir_type_uint, 32);
 
       return;
    }
@@ -4281,7 +4303,7 @@ sampler_size_params_init_resource(struct lp_build_nir_soa_context *bld, struct l
       if (nir_src_is_const(*src))
          params->texture_unit = nir_src_as_int(*src);
       else
-         params->texture_unit_offset = get_src(bld, src, 0);
+         params->texture_unit_offset = cast_type(bld, get_src(bld, src, 0), nir_type_uint, 32);
 
       return;
    }
@@ -4635,8 +4657,12 @@ visit_barrier(struct lp_build_nir_soa_context *bld,
    if (exec_scope != SCOPE_NONE) {
       LLVMBasicBlockRef resume = lp_build_insert_new_block(gallivm, "resume");
 
+      if (bld->flush_single_denorms)
+         lp_build_fpstate_set_denorms_zero(gallivm, true);
       lp_build_coro_suspend_switch(gallivm, bld->coro, resume, false);
       LLVMPositionBuilderAtEnd(gallivm->builder, resume);
+      if (bld->flush_single_denorms)
+         lp_build_fpstate_set_denorms_zero(gallivm, false);
    }
 }
 
@@ -5086,6 +5112,7 @@ visit_intrinsic(struct lp_build_nir_soa_context *bld,
    case nir_intrinsic_load_tess_level_inner:
    case nir_intrinsic_load_patch_vertices_in:
    case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_rasterization_samples_amd:
    case nir_intrinsic_load_sample_pos:
    case nir_intrinsic_load_sample_mask_in:
    case nir_intrinsic_load_view_index:
@@ -5289,7 +5316,7 @@ visit_txs(struct lp_build_nir_soa_context *bld, nir_tex_instr *instr)
                                   nir_type_int, 32);
          break;
       case nir_tex_src_texture_offset:
-         texture_unit_offset = get_src(bld, &instr->src[i].src, 0);
+         texture_unit_offset = cast_type(bld, get_src(bld, &instr->src[i].src, 0), nir_type_uint, 32);
          break;
       case nir_tex_src_texture_handle:
          resource = get_src(bld, &instr->src[i].src, 0);
@@ -5433,6 +5460,7 @@ visit_tex(struct lp_build_nir_soa_context *bld, nir_tex_instr *instr)
    nir_deref_instr *texture_deref_instr = NULL;
    nir_deref_instr *sampler_deref_instr = NULL;
    LLVMValueRef texture_unit_offset = NULL;
+   LLVMValueRef sampler_unit_offset = NULL;
    LLVMValueRef texel[NIR_MAX_VEC_COMPONENTS];
    LLVMValueRef coord_zero = bld->base.zero;
    unsigned coord_vals = instr->coord_components;
@@ -5515,9 +5543,10 @@ visit_tex(struct lp_build_nir_soa_context *bld, nir_tex_instr *instr)
          break;
 
       case nir_tex_src_texture_offset:
-         texture_unit_offset = get_src(bld, &instr->src[i].src, 0);
+         texture_unit_offset = cast_type(bld, get_src(bld, &instr->src[i].src, 0), nir_type_uint, 32);
          break;
       case nir_tex_src_sampler_offset:
+         sampler_unit_offset = cast_type(bld, get_src(bld, &instr->src[i].src, 0), nir_type_uint, 32);
          break;
       case nir_tex_src_texture_handle:
          texture_resource = get_src(bld, &instr->src[i].src, 0);
@@ -5586,6 +5615,7 @@ visit_tex(struct lp_build_nir_soa_context *bld, nir_tex_instr *instr)
    params.texture_index = tex_base_index;
    params.texture_index_offset = texture_unit_offset;
    params.sampler_index = samp_base_index;
+   params.sampler_index_offset = sampler_unit_offset;
    params.coords = coords;
    params.texel = texel;
    params.lod = explicit_lod;
@@ -5706,6 +5736,8 @@ visit_call(struct lp_build_nir_soa_context *bld,
    }
 
    emit_call(bld, fn, instr->num_params + LP_RESV_FUNC_ARGS, args);
+   if (bld->flush_single_denorms)
+      lp_build_fpstate_set_denorms_zero(bld->base.gallivm, false);
    free(args);
 }
 
@@ -6133,7 +6165,17 @@ void lp_build_nir_soa_func(struct gallivm_state *gallivm,
 
    nir_divergence_analysis_impl(impl, impl->function->shader->options->divergence_analysis_options);
    bld.ssa_defs = calloc(impl->ssa_alloc * NIR_MAX_VEC_COMPONENTS * 2, sizeof(LLVMValueRef));
+   /* The float state covers every bit size, so it can only keep the 64-bit
+    * denorms when the 32-bit ones are flushed by the code itself.
+    */
+   const unsigned float_mode = shader->info.float_controls_execution_mode;
+   bld.flush_single_denorms = nir_is_denorm_preserve(float_mode, 64) &&
+                              nir_is_denorm_flush_to_zero(float_mode, 32);
+   if (bld.flush_single_denorms)
+      lp_build_fpstate_set_denorms_zero(gallivm, false);
    visit_cf_list(&bld, &impl->body);
+   if (bld.flush_single_denorms)
+      lp_build_fpstate_set_denorms_zero(gallivm, true);
 
    free(bld.ssa_defs);
    ralloc_free(bld.vars);

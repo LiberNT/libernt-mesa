@@ -503,7 +503,7 @@ aaline_first_line(struct draw_stage *stage, struct prim_header *header)
    const struct pipe_rasterizer_state *rast = draw->rasterizer;
    void *r;
 
-   assert(draw->rasterizer->line_smooth && !draw->rasterizer->multisample);
+   assert(draw_smooths_lines(draw->rasterizer));
 
    if (draw->rasterizer->line_width <= 1.0)
       aaline->half_line_width = 1.0;
@@ -714,7 +714,7 @@ draw_aaline_prepare_outputs(struct draw_context *draw,
    /* update vertex attrib info */
    aaline->pos_slot = draw_current_shader_position_output(draw);
 
-   if (!rast->line_smooth || rast->multisample)
+   if (!draw_smooths_lines(rast))
       return;
 
    /* allocate the extra post-transformed vertex attribute */

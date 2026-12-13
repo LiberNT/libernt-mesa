@@ -280,7 +280,7 @@ struct draw_context
    void *rast_handle;
 
    /** Rasterizer CSOs without culling/stipple/etc */
-   void *rasterizer_no_cull[2][2][2];
+   void *rasterizer_no_cull[2][2][2][2];
 
    struct pipe_viewport_state viewports[PIPE_MAX_VIEWPORTS];
 
@@ -536,6 +536,13 @@ draw_pipeline_flush(struct draw_context *draw,
 
 void
 draw_do_flush(struct draw_context *draw, unsigned flags);
+
+/** Are lines drawn with the smoothed alpha of the AA line stage? */
+static inline bool
+draw_smooths_lines(const struct pipe_rasterizer_state *rast)
+{
+   return rast->line_smooth && (!rast->multisample || rast->line_whole_pixels);
+}
 
 void *
 draw_get_rasterizer_no_cull(struct draw_context *draw,

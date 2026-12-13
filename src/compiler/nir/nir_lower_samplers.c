@@ -62,7 +62,8 @@ lower_tex_src_to_offset(nir_builder *b,
           * Otherwise instr->sampler_index or instr->texture_index would be out
           * of bounds, and they are used as an index to arrays of driver state.
           */
-         if (index_in_array < glsl_array_size(parent->type)) {
+         if (glsl_type_is_unsized_array(parent->type) ||
+             index_in_array < glsl_array_size(parent->type)) {
             base_index += index_in_array * array_elements;
          } else {
             base_index = glsl_array_size(parent->type) - 1;

@@ -1085,6 +1085,47 @@ lp_build_ilog2_sqrt(struct lp_build_context *bld,
 
 
 /**
+ * Moves a texel position by a texel offset and wraps it into [0, period).
+ * Floats hold the positions exactly, so the quotient never rounds up to the
+ * next period.
+ */
+LLVMValueRef
+lp_build_coord_offset_wrap(struct lp_build_sample_context *bld,
+                           LLVMValueRef icoord,
+                           LLVMValueRef offset,
+                           LLVMValueRef period_f)
+{
+   struct lp_build_context *coord_bld = &bld->coord_bld;
+   struct lp_build_context *int_coord_bld = &bld->int_coord_bld;
+   LLVMValueRef coord, count;
+
+   icoord = lp_build_add(int_coord_bld, icoord, offset);
+   coord = lp_build_int_to_float(coord_bld, icoord);
+   count = lp_build_floor(coord_bld, lp_build_div(coord_bld, coord, period_f));
+   coord = lp_build_sub(coord_bld, coord,
+                        lp_build_mul(coord_bld, count, period_f));
+   return lp_build_itrunc(coord_bld, coord);
+}
+
+
+/**
+ * log2(x) within 0.008 and exact at the powers of two: the piecewise linear
+ * approximation plus the parabola that fits the gap between two powers.
+ */
+static LLVMValueRef
+lp_build_lod_log2(struct lp_build_context *bld, LLVMValueRef x)
+{
+   const LLVMValueRef scale = lp_build_const_vec(bld->gallivm, bld->type, 0.3465);
+   const LLVMValueRef lod = lp_build_fast_log2(bld, x);
+   const LLVMValueRef part = lp_build_fract(bld, lod);
+   LLVMValueRef gap = lp_build_mul(bld, part, lp_build_sub(bld, bld->one, part));
+
+   gap = lp_build_mul(bld, gap, scale);
+   return lp_build_add(bld, lod, gap);
+}
+
+
+/**
  * Generate code to compute texture level of detail (lambda).
  * \param derivs  partial derivatives of (s, t, r, q) with respect to X and Y
  * \param lod_bias  optional float vector with the shader lod bias
@@ -1244,7 +1285,7 @@ lp_build_lod_selector(struct lp_build_sample_context *bld,
          if (is_lodq)
             lod = lp_build_log2(lodf_bld, rho);
          else
-            lod = lp_build_fast_log2(lodf_bld, rho);
+            lod = lp_build_lod_log2(lodf_bld, rho);
 
          /* log2(x^2) == 0.5*log2(x) */
          lod = lp_build_mul(lodf_bld, lod,
@@ -1277,7 +1318,8 @@ lp_build_lod_selector(struct lp_build_sample_context *bld,
       }
 
       /* clamp lod */
-      if (bld->static_sampler_state->apply_max_lod) {
+      if (bld->static_sampler_state->apply_max_lod ||
+          bld->static_sampler_state->min_max_lod_equal) {
          LLVMValueRef max_lod =
             dynamic_state->max_lod(bld->gallivm, bld->resources_type,
                                    bld->resources_ptr, sampler_unit);
@@ -1285,7 +1327,8 @@ lp_build_lod_selector(struct lp_build_sample_context *bld,
 
          lod = lp_build_min(lodf_bld, lod, max_lod);
       }
-      if (bld->static_sampler_state->apply_min_lod) {
+      if (bld->static_sampler_state->apply_min_lod ||
+          bld->static_sampler_state->min_max_lod_equal) {
          LLVMValueRef desc_min_lod =
             dynamic_state->min_lod(bld->gallivm, bld->resources_type,
                                    bld->resources_ptr, sampler_unit);
@@ -1333,7 +1376,9 @@ lp_build_lod_selector(struct lp_build_sample_context *bld,
 
       lp_build_name(*out_lod_fpart, "lod_fpart");
    } else {
-      *out_lod_ipart = lp_build_iround(lodf_bld, lod);
+      *out_lod_ipart = lp_build_ifloor(lodf_bld,
+                                       lp_build_add(lodf_bld, lod,
+                                                    lp_build_const_vec(bld->gallivm, lodf_bld->type, 0.5)));
    }
 
    lp_build_name(*out_lod_ipart, "lod_ipart");

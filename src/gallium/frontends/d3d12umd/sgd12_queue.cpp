@@ -8,7 +8,9 @@
 #include "sgd12.h"
 
 #include "cso_cache/cso_context.h"
+#include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "util/u_simple_shaders.h"
 #include "util/u_upload_mgr.h"
 
 static bool
@@ -129,11 +131,24 @@ sgd12_calc_queue_size(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATECOMMANDQU
    return sizeof(struct sgd12_queue);
 }
 
+static struct pipe_stream_output_target *
+sgd12_create_empty_so_target(struct pipe_context *pipe)
+{
+   /* A primitive without a buffer to take it still counts as one that needed
+    * storage, so a target with no room stands in when none is bound. */
+   struct pipe_resource *buffer = pipe_buffer_create(pipe->screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 16);
+   struct pipe_stream_output_target *target = buffer ? pipe->create_stream_output_target(pipe, buffer, 0, 0) : NULL;
+
+   pipe_resource_reference(&buffer, NULL);
+   return target;
+}
+
 static HRESULT APIENTRY
 sgd12_create_queue(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATECOMMANDQUEUE_0050 *args,
                    D3D12DDI_HCOMMANDQUEUE out, D3D12DDI_HRTCOMMANDQUEUE rt)
 {
    struct sgd12_device *device = sgd12_device_from(handle);
+   static const unsigned no_offset = 0;
    if (!args || !out.pDrvPrivate)
       return E_INVALIDARG;
 
@@ -176,8 +191,11 @@ sgd12_create_queue(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATECOMMANDQUEUE
       goto fail;
    queue->cso = cso_create_context(queue->pipe, 0);
    queue->upload = u_upload_create_default(queue->pipe);
-   if (!queue->cso || !queue->upload)
+   queue->empty_fs = util_make_empty_fragment_shader(queue->pipe);
+   queue->empty_so_target = sgd12_create_empty_so_target(queue->pipe);
+   if (!queue->cso || !queue->upload || !queue->empty_fs || !queue->empty_so_target)
       goto fail;
+   queue->pipe->set_stream_output_targets(queue->pipe, 1, &queue->empty_so_target, &no_offset, MESA_PRIM_UNKNOWN);
 
    AcquireSRWLockExclusive(&device->queue_lock);
    device->queues.push_back(queue);
@@ -200,6 +218,8 @@ sgd12_create_queue(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATECOMMANDQUEUE
 fail:
    if (queue->upload) u_upload_destroy(queue->upload);
    if (queue->cso) cso_destroy_context(queue->cso);
+   pipe_so_target_reference(&queue->empty_so_target, NULL);
+   if (queue->empty_fs) queue->pipe->delete_fs_state(queue->pipe, queue->empty_fs);
    if (queue->pipe) queue->pipe->destroy(queue->pipe);
    if (queue->admit_event) CloseHandle(queue->admit_event);
    if (queue->stop_event) CloseHandle(queue->stop_event);
@@ -251,6 +271,8 @@ sgd12_destroy_queue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMMANDQUEUE q_handle)
 
    if (queue->upload) u_upload_destroy(queue->upload);
    if (queue->cso) cso_destroy_context(queue->cso);
+   pipe_so_target_reference(&queue->empty_so_target, NULL);
+   if (queue->empty_fs) queue->pipe->delete_fs_state(queue->pipe, queue->empty_fs);
    if (queue->pipe) queue->pipe->destroy(queue->pipe);
    if (queue->admit_event) CloseHandle(queue->admit_event);
    if (queue->stop_event) CloseHandle(queue->stop_event);

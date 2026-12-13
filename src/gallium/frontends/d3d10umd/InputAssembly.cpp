@@ -139,15 +139,9 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
       struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[StartBuffer + i];
       struct pipe_resource *resource = CastPipeResource(phBuffers[i]);
       Resource *res = CastResource(phBuffers[i]);
-      struct pipe_stream_output_target *so_target =
-         res ? res->so_target : NULL;
 
-      if (so_target && pDevice->draw_so_target != so_target) {
-         if (pDevice->draw_so_target) {
-            pipe_so_target_reference(&pDevice->draw_so_target, NULL);
-         }
-         pipe_so_target_reference(&pDevice->draw_so_target,
-                                  so_target);
+      if (StartBuffer + i == 0) {
+         pDevice->vertex_source = res;
       }
 
       if (resource) {
@@ -321,9 +315,9 @@ CreateElementLayout(
          ve->instance_divisor = 0;
          break;
       case D3D10_DDI_INPUT_PER_INSTANCE_DATA:
-         ve->instance_divisor = pVertexElement->InstanceDataStepRate;
-         if (!ve->instance_divisor)
-            pElementLayout->constant_mask |= 1u << compact_index;
+         /* Without a step rate every instance reads the data of the first one. */
+         ve->instance_divisor = pVertexElement->InstanceDataStepRate ?
+                                pVertexElement->InstanceDataStepRate : UINT32_MAX;
          break;
       }
    }

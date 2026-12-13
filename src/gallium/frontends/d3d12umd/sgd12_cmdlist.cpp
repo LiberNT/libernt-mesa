@@ -15,7 +15,12 @@
 #include "util/u_framebuffer.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/u_surface.h"
 #include "util/u_upload_mgr.h"
+
+extern "C" {
+#include "llvmpipe/lp_texture.h"
+}
 
 enum sgd12_cmd_op : uint16_t
 {
@@ -237,6 +242,7 @@ struct sgd12_resolve_cmd {
    struct sgd12_resource *src;
    uint32_t src_sub;
    DXGI_FORMAT format;
+   D3D12DDI_RESOLVE_MODE mode;
    uint8_t has_rect;
    D3D12DDI_RECT rect;
 };
@@ -671,6 +677,7 @@ sgd12_cmd_resolve(D3D12DDI_HCOMMANDLIST list_handle, D3D12DDI_HRESOURCE dst, UIN
    c.src = sgd12_resource_from(src);
    c.src_sub = src_sub;
    c.format = format;
+   c.mode = D3D12DDI_RESOLVE_MODE_AVERAGE;
    sgd12_emit(sgd12_list_from(list_handle), SGD12_CMD_RESOLVE, 0, &c, sizeof(c));
 }
 
@@ -679,7 +686,6 @@ sgd12_cmd_resolve_region(D3D12DDI_HCOMMANDLIST list_handle, D3D12DDI_HRESOURCE d
                          UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src, UINT src_sub,
                          D3D12DDI_RECT *src_rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode)
 {
-   (void)mode;
    struct sgd12_resolve_cmd c = {};
    c.dst = sgd12_resource_from(dst);
    c.dst_sub = dst_sub;
@@ -688,6 +694,7 @@ sgd12_cmd_resolve_region(D3D12DDI_HCOMMANDLIST list_handle, D3D12DDI_HRESOURCE d
    c.src = sgd12_resource_from(src);
    c.src_sub = src_sub;
    c.format = format;
+   c.mode = mode;
    if (src_rect) {
       c.has_rect = 1;
       c.rect = *src_rect;
@@ -828,6 +835,14 @@ struct sgd12_root_arg_state
    uint32_t constant_counts[SGD12_MAX_ROOT_PARAMS] = {};
 };
 
+struct sgd12_active_query
+{
+   struct pipe_query *query;
+   struct sgd12_query_heap *heap;
+   unsigned index;
+   D3D12DDI_QUERY_TYPE type;
+};
+
 struct sgd12_exec_state
 {
    struct sgd12_queue *queue = NULL;
@@ -844,12 +859,12 @@ struct sgd12_exec_state
    unsigned num_scissors = 0;
    struct pipe_blend_color blend_color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
    struct pipe_stencil_ref stencil_ref = {};
-   struct sgd12_resource *pred_buf = NULL;
-   uint64_t pred_offset = 0;
-   D3D12DDI_PREDICATION_OP pred_op = D3D12DDI_PREDICATION_OP_EQUAL_ZERO;
-   struct pipe_query *active_query = NULL;
-   struct sgd12_query_heap *active_query_heap = NULL;
-   unsigned active_query_index = 0;
+   bool predicated_out = false;
+   std::vector<struct sgd12_active_query> queries;
+   D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW so_views[PIPE_MAX_SO_BUFFERS] = {};
+   struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS] = {};
+   uint32_t *so_counters[PIPE_MAX_SO_BUFFERS] = {};
+   bool so_dirty = false;
    bool gfx_dirty = true;
    int rs_multisample = -1;
 };
@@ -877,14 +892,16 @@ sgd12_prim_mode(D3D12DDI_PRIMITIVE_TOPOLOGY topo, unsigned *patch_verts)
    }
 }
 
+/* The value counts when the predicate is set, not when a command asks. */
 static bool
-sgd12_predicated_out(const struct sgd12_exec_state *st)
+sgd12_predicate_holds(const struct sgd12_pred_cmd *cmd)
 {
-   if (!st->pred_buf || !st->pred_buf->cpu || st->pred_offset + sizeof(uint64_t) > st->pred_buf->size)
+   uint64_t value;
+
+   if (!cmd->buf || !cmd->buf->cpu || cmd->buf->size < sizeof(value) || cmd->offset > cmd->buf->size - sizeof(value))
       return false;
-   uint64_t val = 0;
-   memcpy(&val, st->pred_buf->cpu + st->pred_offset, sizeof(val));
-   return st->pred_op == D3D12DDI_PREDICATION_OP_NOT_EQUAL_ZERO ? (val != 0) : (val == 0);
+   memcpy(&value, cmd->buf->cpu + cmd->offset, sizeof(value));
+   return cmd->op == D3D12DDI_PREDICATION_OP_NOT_EQUAL_ZERO ? value != 0 : value == 0;
 }
 
 static void
@@ -1043,6 +1060,161 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
 }
 
 static void
+sgd12_release_stream_output(struct sgd12_exec_state *st)
+{
+   static const unsigned no_offset = 0;
+   struct pipe_context *pipe = st->queue->pipe;
+
+   pipe->set_stream_output_targets(pipe, 1, &st->queue->empty_so_target, &no_offset, MESA_PRIM_UNKNOWN);
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+      pipe_so_target_reference(&st->so_targets[i], NULL);
+      st->so_counters[i] = NULL;
+   }
+}
+
+/* The filled sizes live in application memory, which other commands may write between two draws. */
+static bool
+sgd12_begin_stream_output(struct sgd12_exec_state *st)
+{
+   struct pipe_context *pipe = st->queue->pipe;
+   unsigned offsets[PIPE_MAX_SO_BUFFERS] = {};
+   bool bound = false;
+
+   if (st->so_dirty) {
+      sgd12_release_stream_output(st);
+      for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+         const D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW &view = st->so_views[i];
+         uint64_t offset = 0;
+         uint64_t counter = 0;
+         struct sgd12_resource *res = sgd12_lookup_buffer(st->queue->device, view.BufferLocation, &offset);
+         struct sgd12_resource *filled = sgd12_lookup_buffer(st->queue->device, view.BufferFilledSizeLocation, &counter);
+         if (!res || !res->pipe || !filled || !filled->cpu || counter + sizeof(uint32_t) > filled->size)
+            continue;
+         st->so_targets[i] = pipe->create_stream_output_target(pipe, res->pipe, (unsigned)offset,
+                                                               (unsigned)MIN2(view.SizeInBytes, res->size - offset));
+         if (st->so_targets[i])
+            st->so_counters[i] = reinterpret_cast<uint32_t *>(filled->cpu + counter);
+      }
+      st->so_dirty = false;
+   }
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+      assert(!st->so_targets[i] == !st->so_counters[i]);
+      if (!st->so_targets[i])
+         continue;
+      offsets[i] = MIN2(*st->so_counters[i], st->so_targets[i]->buffer_size);
+      bound = true;
+   }
+   if (bound)
+      pipe->set_stream_output_targets(pipe, PIPE_MAX_SO_BUFFERS, st->so_targets, offsets, MESA_PRIM_UNKNOWN);
+   return bound;
+}
+
+static void
+sgd12_end_stream_output(struct sgd12_exec_state *st)
+{
+   struct pipe_context *pipe = st->queue->pipe;
+
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+      if (st->so_targets[i])
+         *st->so_counters[i] = pipe->stream_output_target_offset(st->so_targets[i]);
+   }
+}
+
+static bool
+sgd12_query_matches(D3D12DDI_QUERY_HEAP_TYPE heap, D3D12DDI_QUERY_TYPE type, unsigned *pipe_type, unsigned *index)
+{
+   *index = 0;
+   switch (type) {
+   case D3D12DDI_QUERY_TYPE_OCCLUSION:
+   case D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION:
+      *pipe_type = PIPE_QUERY_OCCLUSION_COUNTER;
+      return heap == D3D12DDI_QUERY_HEAP_TYPE_OCCLUSION;
+   case D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS:
+      *pipe_type = PIPE_QUERY_PIPELINE_STATISTICS;
+      return heap == D3D12DDI_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0:
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM1:
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM2:
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3:
+      *pipe_type = PIPE_QUERY_SO_STATISTICS;
+      *index = (unsigned)type - (unsigned)D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0;
+      return heap == D3D12DDI_QUERY_HEAP_TYPE_SO_STATISTICS;
+   default:
+      return false;
+   }
+}
+
+static void
+sgd12_store_query(const struct sgd12_active_query &active, const union pipe_query_result &res)
+{
+   uint8_t *out = active.heap->results + (size_t)active.index * active.heap->element_size;
+
+   switch (active.type) {
+   case D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS: {
+      const struct pipe_query_data_pipeline_statistics &s = res.pipeline_statistics;
+      const D3D12_QUERY_DATA_PIPELINE_STATISTICS data = {
+         s.ia_vertices, s.ia_primitives, s.vs_invocations, s.gs_invocations, s.gs_primitives, s.c_invocations,
+         s.c_primitives, s.ps_invocations, s.hs_invocations, s.ds_invocations, s.cs_invocations
+      };
+      assert(active.heap->element_size == sizeof(data));
+      memcpy(out, &data, sizeof(data));
+      break;
+   }
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0:
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM1:
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM2:
+   case D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3: {
+      const D3D12_QUERY_DATA_SO_STATISTICS data = {
+         res.so_statistics.num_primitives_written, res.so_statistics.primitives_storage_needed
+      };
+      assert(active.heap->element_size == sizeof(data));
+      memcpy(out, &data, sizeof(data));
+      break;
+   }
+   default: {
+      const uint64_t data = active.type == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION ? res.u64 != 0 : res.u64;
+      assert(active.heap->element_size == sizeof(data));
+      memcpy(out, &data, sizeof(data));
+      break;
+   }
+   }
+}
+
+/* A pipeline that forces its sample count rasterizes without the depth buffer,
+ * and a draw without any target covers what its viewports and scissors reach. */
+static void
+sgd12_update_framebuffer(struct sgd12_exec_state *st)
+{
+   struct pipe_context *pipe = st->queue->pipe;
+   const struct sgd12_rasterizer_state *rs = st->gfx_pso->rasterizer;
+   const uint8_t forced = rs ? rs->forced_samples : 0;
+   unsigned width = st->fb.width, height = st->fb.height;
+
+   if (!st->fb.nr_cbufs && !st->fb.zsbuf.texture) {
+      const float limit = (float)pipe->screen->caps.max_texture_2d_size;
+      width = height = 1;
+      for (unsigned i = 0; i < st->num_vps; ++i) {
+         const struct pipe_viewport_state *vp = &st->vps[i];
+         const float right = ceilf(CLAMP(vp->translate[0] + fabsf(vp->scale[0]), 0.0f, limit));
+         const float bottom = ceilf(CLAMP(vp->translate[1] + fabsf(vp->scale[1]), 0.0f, limit));
+         const bool cut = i < st->num_scissors;
+         width = MAX2(width, cut ? MIN2((unsigned)right, (unsigned)st->scissors[i].maxx) : (unsigned)right);
+         height = MAX2(height, cut ? MIN2((unsigned)bottom, (unsigned)st->scissors[i].maxy) : (unsigned)bottom);
+      }
+   }
+   if (st->fb.width == width && st->fb.height == height && st->fb.forced_samples == forced)
+      return;
+
+   st->fb.width = width;
+   st->fb.height = height;
+   st->fb.forced_samples = forced;
+   struct pipe_framebuffer_state fb = st->fb;
+   if (forced)
+      memset(&fb.zsbuf, 0, sizeof(fb.zsbuf));
+   pipe->set_framebuffer_state(pipe, &fb);
+}
+
+static void
 sgd12_prepare_graphics(struct sgd12_exec_state *st)
 {
    struct pipe_context *pipe = st->queue->pipe;
@@ -1053,19 +1225,31 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
    if (!pso)
       return;
 
+   sgd12_update_framebuffer(st);
+
    /* Triangles rasterize per sample on a multisampled target, and the sample
     * mask applies to the single sample of any other target. */
-   const int multisample = util_framebuffer_get_num_samples(&st->fb) > 1 || !(pso->sample_mask & 1);
+   const unsigned forced = st->fb.forced_samples;
+   const int multisample = forced ? forced > 1 :
+                           util_framebuffer_get_num_samples(&st->fb) > 1 || !(pso->sample_mask & 1);
    if (pso->rasterizer && (st->gfx_dirty || multisample != st->rs_multisample)) {
       struct pipe_rasterizer_state rs = pso->rasterizer->state;
       rs.multisample = multisample;
+      rs.rasterizer_discard = pso->rasterizer_discard;
+      rs.rasterization_stream = pso->rasterized_stream;
       cso_set_rasterizer(cso, &rs);
       st->rs_multisample = multisample;
    }
 
    if (st->gfx_dirty) {
-      if (pso->blend)
-         cso_set_blend(cso, &pso->blend->state);
+      if (pso->blend) {
+         const struct sgd12_shader *ps = pso->shaders[MESA_SHADER_FRAGMENT];
+         struct pipe_blend_state blend = pso->blend->state;
+         /* A pixel shader that writes its own coverage mask turns alpha to coverage off. */
+         if (ps && ps->nir && (ps->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+            blend.alpha_to_coverage = 0;
+         cso_set_blend(cso, &blend);
+      }
       if (pso->depth_stencil)
          cso_set_depth_stencil_alpha(cso, &pso->depth_stencil->state);
       pipe->set_sample_mask(pipe, pso->sample_mask);
@@ -1078,7 +1262,7 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
       void *tcs = sgd12_queue_get_shader_cso(st->queue, pso->shaders[MESA_SHADER_TESS_CTRL]);
       void *tes = sgd12_queue_get_shader_cso(st->queue, pso->shaders[MESA_SHADER_TESS_EVAL]);
       cso_set_vertex_shader_handle(cso, vs);
-      cso_set_fragment_shader_handle(cso, fs);
+      cso_set_fragment_shader_handle(cso, fs ? fs : st->queue->empty_fs);
       cso_set_geometry_shader_handle(cso, gs);
       if (pipe->bind_tcs_state)
          cso_set_tessctrl_shader_handle(cso, tcs);
@@ -1100,8 +1284,10 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
                   velems.velems[dloc].src_offset = e.AlignedByteOffset;
                   velems.velems[dloc].vertex_buffer_index = e.InputSlot;
                   velems.velems[dloc].src_format = sgd12_format(e.Format);
+                  /* Without a step rate every instance reads the data of the first one. */
                   velems.velems[dloc].instance_divisor =
-                     e.InputSlotClass == D3D12DDI_INPUT_CLASSIFICIATION_PER_INSTANCE_DATA ? e.InstanceDataStepRate : 0;
+                     e.InputSlotClass != D3D12DDI_INPUT_CLASSIFICIATION_PER_INSTANCE_DATA ? 0 :
+                     e.InstanceDataStepRate ? e.InstanceDataStepRate : UINT32_MAX;
                   velems.velems[dloc].src_stride =
                      e.InputSlot < SGD12_MAX_VERTEX_BUFFERS ? st->vbs[e.InputSlot].StrideInBytes : 0;
                   matched = true;
@@ -1121,6 +1307,7 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
 
    /* Vertex buffers */
    struct pipe_vertex_buffer pvbs[SGD12_MAX_VERTEX_BUFFERS] = {};
+   unsigned ends[SGD12_MAX_VERTEX_BUFFERS] = {};
    unsigned num_vbs = 0;
    for (unsigned i = 0; i < SGD12_MAX_VERTEX_BUFFERS; ++i) {
       if (!st->vbs[i].BufferLocation || !st->vbs[i].SizeInBytes)
@@ -1130,10 +1317,18 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
       if (res && res->pipe) {
          pvbs[i].buffer.resource = res->pipe;
          pvbs[i].buffer_offset = (unsigned)off;
+         ends[i] = (unsigned)MIN2(off + st->vbs[i].SizeInBytes, (uint64_t)UINT32_MAX);
          num_vbs = i + 1u;
       }
    }
    pipe->set_vertex_buffers(pipe, num_vbs, num_vbs ? pvbs : NULL);
+   if (pipe->set_buffer_ends) {
+      uint64_t off = 0;
+      const struct sgd12_resource *ib_res = sgd12_lookup_buffer(device, st->ib.BufferLocation, &off);
+      const uint64_t end = ib_res && ib_res->pipe ? off + st->ib.SizeInBytes : 0;
+
+      pipe->set_buffer_ends(pipe, num_vbs, ends, (unsigned)MIN2(end, (uint64_t)UINT32_MAX));
+   }
 
    /* Viewports and scissors */
    if (st->num_vps)
@@ -1161,7 +1356,7 @@ static void
 sgd12_do_draw(struct sgd12_exec_state *st, bool indexed, uint32_t count, uint32_t instances,
               uint32_t start, int32_t base_vertex, uint32_t start_instance)
 {
-   if (!count || !instances || !st->gfx_pso || sgd12_predicated_out(st))
+   if (!count || !instances || !st->gfx_pso || st->predicated_out)
       return;
 
    sgd12_prepare_graphics(st);
@@ -1182,25 +1377,36 @@ sgd12_do_draw(struct sgd12_exec_state *st, bool indexed, uint32_t count, uint32_
    if (indexed) {
       uint64_t off = 0;
       struct sgd12_resource *ib_res = sgd12_lookup_buffer(st->queue->device, st->ib.BufferLocation, &off);
-      if (!ib_res || !ib_res->pipe)
-         return;
       const unsigned index_size = st->ib.Format == DXGI_FORMAT_R32_UINT ? 4u : 2u;
       info.index_size = (uint8_t)index_size;
-      info.index.resource = ib_res->pipe;
-      draw.start = start + (unsigned)(off / index_size);
+      if (ib_res && ib_res->pipe) {
+         info.index.resource = ib_res->pipe;
+         draw.start = (unsigned)MIN2(start + off / index_size, (uint64_t)UINT32_MAX);
+      } else {
+         /* Every index reads as zero, the end set with the state covers none */
+         static const uint32_t no_index = 0;
+
+         if (!pipe->set_buffer_ends)
+            return;
+         info.has_user_indices = true;
+         info.index.user = &no_index;
+      }
       if (st->gfx_pso->strip_cut != D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED) {
          info.primitive_restart = true;
          info.restart_index = st->gfx_pso->strip_cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF
                               ? 0xffffffffu : 0xffffu;
       }
    }
+   const bool capture = sgd12_begin_stream_output(st);
    pipe->draw_vbo(pipe, &info, 0, NULL, &draw, 1);
+   if (capture)
+      sgd12_end_stream_output(st);
 }
 
 static void
 sgd12_do_dispatch(struct sgd12_exec_state *st, uint32_t x, uint32_t y, uint32_t z)
 {
-   if (!x || !y || !z || !st->cs_pso || !st->cs_pso->shaders[MESA_SHADER_COMPUTE] || sgd12_predicated_out(st))
+   if (!x || !y || !z || !st->cs_pso || !st->cs_pso->shaders[MESA_SHADER_COMPUTE] || st->predicated_out)
       return;
    struct pipe_context *pipe = st->queue->pipe;
    struct sgd12_shader *cs = st->cs_pso->shaders[MESA_SHADER_COMPUTE];
@@ -1224,6 +1430,198 @@ sgd12_do_dispatch(struct sgd12_exec_state *st, uint32_t x, uint32_t y, uint32_t 
       pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
 }
 
+static uint32_t
+sgd12_clear_integer(float value, bool is_signed)
+{
+   if (is_signed)
+      return value > -2147483648.0f ? (value < 2147483648.0f ? (uint32_t)(int32_t)value : 0x7fffffffu)
+                                    : (value <= -2147483648.0f ? 0x80000000u : 0u);
+   return value > 0.0f ? (value < 4294967296.0f ? (uint32_t)value : 0xffffffffu) : 0u;
+}
+
+/* Integer targets take the truncated color, limited to the range of the format */
+static union pipe_color_union
+sgd12_clear_color(enum pipe_format format, const float color[4])
+{
+   union pipe_color_union result;
+   const bool is_sint = util_format_is_pure_sint(format);
+
+   memcpy(result.f, color, sizeof(result.f));
+   if (is_sint || util_format_is_pure_uint(format)) {
+      for (unsigned i = 0; i < 4; ++i)
+         result.ui[i] = sgd12_clear_integer(color[i], is_sint);
+   }
+   return result;
+}
+
+/* An unsigned clear stores the low bits of each value in the channel, whatever the format */
+static void
+sgd12_pack_bits(enum pipe_format format, const uint32_t values[4], union util_color *texel)
+{
+   memset(texel, 0, sizeof(*texel));
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
+      texel->ui[0] = (values[0] & 0x7ffu) | (values[1] & 0x7ffu) << 11 | (values[2] & 0x3ffu) << 22;
+      return;
+   }
+   const struct util_format_description *desc = util_format_description(format);
+   assert(desc->block.width == 1 && desc->block.height == 1 && desc->block.bits <= sizeof(*texel) * 8);
+   for (unsigned i = 0; i < 4; ++i) {
+      const unsigned channel = desc->swizzle[i];
+      if (channel >= desc->nr_channels)
+         continue;
+      const unsigned size = desc->channel[channel].size, shift = desc->channel[channel].shift;
+      assert(shift % 32 + size <= 32);
+      texel->ui[shift / 32] |= (size < 32 ? values[i] & ((1u << size) - 1) : values[i]) << (shift % 32);
+   }
+}
+
+static void
+sgd12_clear_uav(struct pipe_context *pipe, const struct sgd12_clear_uav_cmd *c, bool is_float,
+                const D3D12DDI_RECT *rects)
+{
+   const struct pipe_image_view *image = &c->view->image;
+   struct pipe_resource *resource = image->resource;
+   const enum pipe_format format = image->format != PIPE_FORMAT_NONE ? image->format : PIPE_FORMAT_R32_UINT;
+   const unsigned bytes = util_format_get_blocksize(format);
+   union util_color texel;
+
+   if (is_float) {
+      float color[4];
+      memcpy(color, c->values, sizeof(color));
+      const union pipe_color_union converted = sgd12_clear_color(format, color);
+      util_pack_color_union(format, &texel, &converted);
+   } else {
+      sgd12_pack_bits(format, c->values, &texel);
+   }
+
+   const bool buffer = resource->target == PIPE_BUFFER;
+   const unsigned level = buffer ? 0 : image->u.tex.level;
+   const unsigned width = buffer ? image->u.buf.size / bytes : u_minify(resource->width0, level);
+   const unsigned height = buffer ? 1 : u_minify(resource->height0, level);
+   const D3D12DDI_RECT whole = { 0, 0, (LONG)width, (LONG)height };
+   const uint32_t count = c->rect_count ? c->rect_count : 1;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const D3D12DDI_RECT *rect = c->rect_count ? &rects[i] : &whole;
+      struct pipe_box box = {};
+      box.x = MAX2(rect->left, 0);
+      box.y = MAX2(rect->top, 0);
+      box.width = (int)MIN2((unsigned)MAX2(rect->right, 0), width) - box.x;
+      box.height = (int)MIN2((unsigned)MAX2(rect->bottom, 0), height) - box.y;
+      if (box.width <= 0 || box.height <= 0)
+         continue;
+      if (buffer) {
+         pipe->clear_buffer(pipe, resource, image->u.buf.offset + box.x * bytes, box.width * bytes, &texel, bytes);
+         continue;
+      }
+      box.z = image->u.tex.first_layer;
+      box.depth = image->u.tex.last_layer - image->u.tex.first_layer + 1;
+      struct pipe_transfer *transfer = NULL;
+      uint8_t *data = static_cast<uint8_t *>(pipe->texture_map(pipe, resource, level, PIPE_MAP_WRITE, &box, &transfer));
+      if (!data)
+         continue;
+      util_fill_box(data, format, transfer->stride, transfer->layer_stride, 0, 0, 0, box.width, box.height, box.depth,
+                    &texel);
+      pipe->texture_unmap(pipe, transfer);
+   }
+}
+
+/* Where the bytes of one plane sit in a texel; a depth buffer keeps its stencil plane in the same texels */
+struct sgd12_plane { unsigned offset, data, size; bool shared; };
+
+static struct sgd12_plane
+sgd12_format_plane(enum pipe_format format, unsigned plane)
+{
+   if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+      return plane ? sgd12_plane{ 3, 1, 1, true } : sgd12_plane{ 0, 3, 4, true };
+   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+      return plane ? sgd12_plane{ 4, 1, 1, true } : sgd12_plane{ 0, 4, 4, true };
+   const unsigned bytes = util_format_get_blocksize(format);
+   return { 0, bytes, bytes, false };
+}
+
+static unsigned
+sgd12_subresource_plane(const struct sgd12_resource *res, uint64_t sub)
+{
+   const unsigned layers = res->type == D3D12DDI_RT_TEXTURE3D ? 1u : MAX2(res->pipe->array_size, 1u);
+   return (unsigned)(sub / (MAX2(res->mip_levels, 1u) * layers));
+}
+
+static void
+sgd12_copy_plane(uint8_t *dst, unsigned dst_step, unsigned dst_stride, const struct sgd12_plane &to,
+                 const uint8_t *src, unsigned src_step, unsigned src_stride, const struct sgd12_plane &from,
+                 unsigned width, unsigned height)
+{
+   const unsigned data = MIN2(to.data, from.data), pad = to.shared ? 0 : to.size - data;
+
+   for (unsigned y = 0; y < height; ++y) {
+      for (unsigned x = 0; x < width; ++x) {
+         uint8_t *texel = dst + (size_t)y * dst_stride + (size_t)x * dst_step + to.offset;
+         memcpy(texel, src + (size_t)y * src_stride + (size_t)x * src_step + from.offset, data);
+         if (pad)
+            memset(texel + data, 0, pad);
+      }
+   }
+}
+
+static void
+sgd12_take_extreme(enum pipe_format format, bool minimum, union pipe_color_union *kept,
+                   const union pipe_color_union *texels, unsigned width)
+{
+   const bool is_uint = util_format_is_pure_uint(format), is_sint = util_format_is_pure_sint(format);
+
+   for (unsigned x = 0; x < width; ++x) {
+      for (unsigned i = 0; i < 4; ++i) {
+         union pipe_color_union *to = &kept[x];
+         const union pipe_color_union *from = &texels[x];
+         if (is_uint)
+            to->ui[i] = minimum ? MIN2(to->ui[i], from->ui[i]) : MAX2(to->ui[i], from->ui[i]);
+         else if (is_sint)
+            to->i[i] = minimum ? MIN2(to->i[i], from->i[i]) : MAX2(to->i[i], from->i[i]);
+         else
+            to->f[i] = minimum ? fminf(to->f[i], from->f[i]) : fmaxf(to->f[i], from->f[i]);
+      }
+   }
+}
+
+/* Each channel becomes the smallest or the largest value among the samples */
+static void
+sgd12_resolve_extreme(struct pipe_context *pipe, const struct pipe_blit_info *blit, bool minimum)
+{
+   const enum pipe_format format = blit->src.format;
+   const unsigned width = blit->src.box.width, height = blit->src.box.height;
+   const unsigned samples = blit->src.resource->nr_samples;
+
+   assert(samples > 1 && blit->dst.resource->nr_samples <= 1);
+   /* The adapter has no programmable sample positions, so the runtime refuses depth buffers */
+   assert(!util_format_is_depth_or_stencil(blit->src.resource->format));
+
+   std::vector<union pipe_color_union> kept((size_t)width * height), row(width);
+   for (unsigned sample = 0; sample < samples; ++sample) {
+      struct pipe_transfer *transfer = NULL;
+      const uint8_t *data = static_cast<const uint8_t *>(llvmpipe_transfer_map_ms(pipe, blit->src.resource,
+                                      blit->src.level, PIPE_MAP_READ, sample, &blit->src.box, &transfer));
+      if (!data)
+         return;
+      for (unsigned y = 0; y < height; ++y) {
+         union pipe_color_union *line = &kept[(size_t)y * width];
+         util_format_unpack_rgba(format, sample ? row.data() : line, data + (size_t)y * transfer->stride, width);
+         if (sample)
+            sgd12_take_extreme(format, minimum, line, row.data(), width);
+      }
+      pipe->texture_unmap(pipe, transfer);
+   }
+
+   struct pipe_transfer *transfer = NULL;
+   uint8_t *data = static_cast<uint8_t *>(pipe->texture_map(pipe, blit->dst.resource, blit->dst.level, PIPE_MAP_WRITE,
+                                                            &blit->dst.box, &transfer));
+   if (!data)
+      return;
+   for (unsigned y = 0; y < height; ++y)
+      util_format_pack_rgba(format, data + (size_t)y * transfer->stride, &kept[(size_t)y * width], width);
+   pipe->texture_unmap(pipe, transfer);
+}
+
 static void
 sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_cmd *c)
 {
@@ -1234,18 +1632,20 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
    if (!c->dst_pitched && c->src_pitched) {
       /* Buffer (pitched footprint) -> Texture subresource */
       const unsigned sub = (unsigned)c->dst_off_or_sub;
-      const unsigned mip = sub % MAX2(c->dst->mip_levels, 1u);
-      const unsigned layer = sub / MAX2(c->dst->mip_levels, 1u);
-      const enum pipe_format fmt = c->dst->pipe->format;
+      struct pipe_resource *dst = sgd12_plane_texture(c->dst, sgd12_subresource_plane(c->dst, sub));
+      const unsigned mip = sgd12_level(dst, sub % MAX2(c->dst->mip_levels, 1u));
+      const unsigned layer = sub / MAX2(c->dst->mip_levels, 1u) % MAX2(dst->array_size, 1u);
+      const struct sgd12_plane plane = sgd12_format_plane(dst->format, sgd12_subresource_plane(c->dst, sub));
+      const enum pipe_format fmt = dst->format;
       const unsigned bx = c->has_box ? (unsigned)c->box.Left : 0;
       const unsigned by = c->has_box ? (unsigned)c->box.Top : 0;
       const unsigned bz = c->has_box ? (unsigned)c->box.Front : 0;
       const unsigned w = c->has_box ? (unsigned)(c->box.Right - c->box.Left) : c->src_layout.PhysicalWidth;
       const unsigned h = c->has_box ? (unsigned)(c->box.Bottom - c->box.Top) : c->src_layout.PhysicalHeight;
       const unsigned d = c->has_box ? (unsigned)(c->box.Back - c->box.Front) : c->src_layout.PhysicalDepth;
-      const unsigned mw = u_minify(c->dst->pipe->width0, mip);
-      const unsigned mh = u_minify(c->dst->pipe->height0, mip);
-      const unsigned md = c->dst->type == D3D12DDI_RT_TEXTURE3D ? u_minify(c->dst->pipe->depth0, mip) : 1u;
+      const unsigned mw = u_minify(dst->width0, mip);
+      const unsigned mh = u_minify(dst->height0, mip);
+      const unsigned md = c->dst->type == D3D12DDI_RT_TEXTURE3D ? u_minify(dst->depth0, mip) : 1u;
       struct pipe_box dst_box = {};
       dst_box.x = (int)c->dst_x;
       dst_box.y = (int)c->dst_y;
@@ -1257,14 +1657,26 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
          return;
       const unsigned bw = util_format_get_blockwidth(fmt);
       const unsigned bh = util_format_get_blockheight(fmt);
-      const unsigned bs = util_format_get_blocksize(fmt);
+      const unsigned bs = plane.size;
       const uint64_t src_off = c->src_off_or_sub +
                                (uint64_t)bz * c->src_layout.SlicePitch +
                                (uint64_t)(by / bh) * c->src_layout.Pitch +
                                (uint64_t)(bx / bw) * bs;
       if (src_off >= c->src->size)
          return;
-      pipe->texture_subdata(pipe, c->dst->pipe, mip, PIPE_MAP_WRITE, &dst_box,
+      if (plane.shared) {
+         const struct sgd12_plane packed = { 0, plane.size, plane.size, false };
+         struct pipe_transfer *xfer = NULL;
+         uint8_t *mapped = static_cast<uint8_t *>(pipe->texture_map(pipe, dst, mip, PIPE_MAP_READ_WRITE,
+                                                                    &dst_box, &xfer));
+         if (!mapped)
+            return;
+         sgd12_copy_plane(mapped, util_format_get_blocksize(fmt), xfer->stride, plane, c->src->cpu + src_off, bs,
+                          c->src_layout.Pitch, packed, dst_box.width, dst_box.height);
+         pipe->texture_unmap(pipe, xfer);
+         return;
+      }
+      pipe->texture_subdata(pipe, dst, mip, PIPE_MAP_WRITE, &dst_box,
                             c->src->cpu + src_off, c->src_layout.Pitch, c->src_layout.SlicePitch);
       return;
    }
@@ -1272,11 +1684,13 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
    if (c->dst_pitched && !c->src_pitched) {
       /* Texture subresource -> Buffer (pitched footprint) */
       const unsigned sub = (unsigned)c->src_off_or_sub;
-      const unsigned mip = sub % MAX2(c->src->mip_levels, 1u);
-      const unsigned layer = sub / MAX2(c->src->mip_levels, 1u);
-      const unsigned mw = u_minify(c->src->pipe->width0, mip);
-      const unsigned mh = u_minify(c->src->pipe->height0, mip);
-      const unsigned md = c->src->type == D3D12DDI_RT_TEXTURE3D ? u_minify(c->src->pipe->depth0, mip) : 1u;
+      struct pipe_resource *src = sgd12_plane_texture(c->src, sgd12_subresource_plane(c->src, sub));
+      const unsigned mip = sgd12_level(src, sub % MAX2(c->src->mip_levels, 1u));
+      const unsigned layer = sub / MAX2(c->src->mip_levels, 1u) % MAX2(src->array_size, 1u);
+      const struct sgd12_plane plane = sgd12_format_plane(src->format, sgd12_subresource_plane(c->src, sub));
+      const unsigned mw = u_minify(src->width0, mip);
+      const unsigned mh = u_minify(src->height0, mip);
+      const unsigned md = c->src->type == D3D12DDI_RT_TEXTURE3D ? u_minify(src->depth0, mip) : 1u;
       struct pipe_box src_box = {};
       src_box.x = c->has_box ? (int)c->box.Left : 0;
       src_box.y = c->has_box ? (int)c->box.Top : 0;
@@ -1287,13 +1701,13 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
       if (src_box.width <= 0 || src_box.height <= 0 || src_box.depth <= 0 || !c->dst->cpu)
          return;
       struct pipe_transfer *xfer = NULL;
-      uint8_t *mapped = static_cast<uint8_t *>(pipe->texture_map(pipe, c->src->pipe, mip, PIPE_MAP_READ, &src_box, &xfer));
+      uint8_t *mapped = static_cast<uint8_t *>(pipe->texture_map(pipe, src, mip, PIPE_MAP_READ, &src_box, &xfer));
       if (!mapped)
          return;
-      const enum pipe_format fmt = c->src->pipe->format;
+      const enum pipe_format fmt = src->format;
       const unsigned bw = util_format_get_blockwidth(fmt);
       const unsigned bh = util_format_get_blockheight(fmt);
-      const unsigned bs = util_format_get_blocksize(fmt);
+      const unsigned bs = plane.size;
       const unsigned row_bytes = DIV_ROUND_UP((unsigned)src_box.width, bw) * bs;
       const unsigned rows = DIV_ROUND_UP((unsigned)src_box.height, bh);
       for (int z = 0; z < src_box.depth; ++z) {
@@ -1303,9 +1717,13 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
                                      (uint64_t)(c->dst_y / bh + y) * c->dst_layout.Pitch +
                                      (uint64_t)(c->dst_x / bw) * bs;
             if (dst_off + row_bytes <= c->dst->size) {
-               memcpy(c->dst->cpu + dst_off,
-                      mapped + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride,
-                      row_bytes);
+               const uint8_t *row = mapped + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride;
+               const struct sgd12_plane packed = { 0, plane.size, plane.size, false };
+               if (plane.shared)
+                  sgd12_copy_plane(c->dst->cpu + dst_off, bs, 0, packed, row, util_format_get_blocksize(fmt), 0, plane,
+                                   src_box.width, 1);
+               else
+                  memcpy(c->dst->cpu + dst_off, row, row_bytes);
             }
          }
       }
@@ -1316,14 +1734,16 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
    if (!c->dst_pitched && !c->src_pitched) {
       /* Texture subresource -> Texture subresource */
       const unsigned dst_sub = (unsigned)c->dst_off_or_sub;
-      const unsigned dst_mip = dst_sub % MAX2(c->dst->mip_levels, 1u);
-      const unsigned dst_layer = dst_sub / MAX2(c->dst->mip_levels, 1u);
+      struct pipe_resource *dst = sgd12_plane_texture(c->dst, sgd12_subresource_plane(c->dst, dst_sub));
+      const unsigned dst_mip = sgd12_level(dst, dst_sub % MAX2(c->dst->mip_levels, 1u));
+      const unsigned dst_layer = dst_sub / MAX2(c->dst->mip_levels, 1u) % MAX2(dst->array_size, 1u);
       const unsigned src_sub = (unsigned)c->src_off_or_sub;
-      const unsigned src_mip = src_sub % MAX2(c->src->mip_levels, 1u);
-      const unsigned src_layer = src_sub / MAX2(c->src->mip_levels, 1u);
-      const unsigned mw = u_minify(c->src->pipe->width0, src_mip);
-      const unsigned mh = u_minify(c->src->pipe->height0, src_mip);
-      const unsigned md = c->src->type == D3D12DDI_RT_TEXTURE3D ? u_minify(c->src->pipe->depth0, src_mip) : 1u;
+      struct pipe_resource *src = sgd12_plane_texture(c->src, sgd12_subresource_plane(c->src, src_sub));
+      const unsigned src_mip = sgd12_level(src, src_sub % MAX2(c->src->mip_levels, 1u));
+      const unsigned src_layer = src_sub / MAX2(c->src->mip_levels, 1u) % MAX2(src->array_size, 1u);
+      const unsigned mw = u_minify(src->width0, src_mip);
+      const unsigned mh = u_minify(src->height0, src_mip);
+      const unsigned md = c->src->type == D3D12DDI_RT_TEXTURE3D ? u_minify(src->depth0, src_mip) : 1u;
       struct pipe_box src_box = {};
       src_box.x = c->has_box ? (int)c->box.Left : 0;
       src_box.y = c->has_box ? (int)c->box.Top : 0;
@@ -1332,8 +1752,34 @@ sgd12_do_copy_texture(struct sgd12_exec_state *st, const struct sgd12_copy_tex_c
       src_box.height = (int)(c->has_box ? (c->box.Bottom - c->box.Top) : mh);
       src_box.depth = (int)(c->has_box ? (c->box.Back - c->box.Front) : md);
       const unsigned dst_z = c->dst->type == D3D12DDI_RT_TEXTURE3D ? c->dst_z : dst_layer;
-      pipe->resource_copy_region(pipe, c->dst->pipe, dst_mip, c->dst_x, c->dst_y, dst_z,
-                                 c->src->pipe, src_mip, &src_box);
+      const enum pipe_format dst_format = dst->format, src_format = src->format;
+      const struct sgd12_plane to = sgd12_format_plane(dst_format, sgd12_subresource_plane(c->dst, dst_sub));
+      const struct sgd12_plane from = sgd12_format_plane(src_format, sgd12_subresource_plane(c->src, src_sub));
+      if (to.shared || from.shared) {
+         struct pipe_box dst_box = src_box;
+         dst_box.x = (int)c->dst_x;
+         dst_box.y = (int)c->dst_y;
+         dst_box.z = (int)dst_z;
+         const unsigned samples = MAX2(src->nr_samples, 1);
+         assert(samples == MAX2(dst->nr_samples, 1));
+         for (unsigned sample = 0; sample < samples; ++sample) {
+            struct pipe_transfer *read = NULL, *write = NULL;
+            uint8_t *data = static_cast<uint8_t *>(llvmpipe_transfer_map_ms(pipe, src, src_mip, PIPE_MAP_READ,
+                                                                            sample, &src_box, &read));
+            uint8_t *target = data ? static_cast<uint8_t *>(llvmpipe_transfer_map_ms(pipe, dst, dst_mip,
+                                                            PIPE_MAP_READ_WRITE, sample, &dst_box, &write)) : NULL;
+            if (target) {
+               sgd12_copy_plane(target, util_format_get_blocksize(dst_format), write->stride, to, data,
+                                util_format_get_blocksize(src_format), read->stride, from, src_box.width, src_box.height);
+               pipe->texture_unmap(pipe, write);
+            }
+            if (data)
+               pipe->texture_unmap(pipe, read);
+         }
+         return;
+      }
+      pipe->resource_copy_region(pipe, dst, dst_mip, c->dst_x, c->dst_y, dst_z,
+                                 src, src_mip, &src_box);
    }
 }
 
@@ -1411,8 +1857,14 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_IA_IB:
          memcpy(&st->ib, payload, sizeof(st->ib));
          break;
-      case SGD12_CMD_SO_TARGETS:
+      case SGD12_CMD_SO_TARGETS: {
+         const unsigned count = hdr.size / sizeof(D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW);
+         for (unsigned i = 0; i < count && (hdr.aux + i) < PIPE_MAX_SO_BUFFERS; ++i)
+            memcpy(&st->so_views[hdr.aux + i], payload + i * sizeof(D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW),
+                   sizeof(D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW));
+         st->so_dirty = true;
          break;
+      }
       case SGD12_CMD_RS_VIEWPORTS: {
          const unsigned count = MIN2((unsigned)hdr.aux, SGD12_MAX_VIEWPORTS);
          const D3D12DDI_VIEWPORT *vps = reinterpret_cast<const D3D12DDI_VIEWPORT *>(payload);
@@ -1488,18 +1940,18 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
          }
          st->fb.width = width ? width : 1u;
          st->fb.height = height ? height : 1u;
+         st->fb.forced_samples = 0;
          pipe->set_framebuffer_state(pipe, &st->fb);
          break;
       }
       case SGD12_CMD_CLEAR_RTV: {
          struct sgd12_clear_rtv_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          if (!c.view || !c.view->surface.texture)
             break;
-         union pipe_color_union col;
-         memcpy(col.f, c.color, sizeof(c.color));
+         const union pipe_color_union col = sgd12_clear_color(c.view->surface.format, c.color);
          const unsigned w = u_minify(c.view->surface.texture->width0, c.view->surface.level);
          const unsigned h = u_minify(c.view->surface.texture->height0, c.view->surface.level);
          if (!c.rect_count) {
@@ -1520,7 +1972,7 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_CLEAR_DSV: {
          struct sgd12_clear_dsv_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          if (!c.view || !c.view->surface.texture)
             break;
@@ -1551,22 +2003,12 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_CLEAR_UAV_FLOAT: {
          struct sgd12_clear_uav_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          if (!c.view || !c.view->image.resource)
             break;
-         if (c.view->image.resource->target == PIPE_BUFFER) {
-            const unsigned bs = MAX2(util_format_get_blocksize(c.view->image.format), 4u);
-            pipe->clear_buffer(pipe, c.view->image.resource, c.view->image.u.buf.offset,
-                               c.view->image.u.buf.size, c.values, MIN2(bs, 16u));
-         } else if (pipe->clear_texture) {
-            struct pipe_box box = {};
-            box.width = u_minify(c.view->image.resource->width0, c.view->image.u.tex.level);
-            box.height = u_minify(c.view->image.resource->height0, c.view->image.u.tex.level);
-            box.z = c.view->image.u.tex.first_layer;
-            box.depth = c.view->image.u.tex.last_layer - c.view->image.u.tex.first_layer + 1;
-            pipe->clear_texture(pipe, c.view->image.resource, c.view->image.u.tex.level, &box, c.values);
-         }
+         sgd12_clear_uav(pipe, &c, hdr.op == SGD12_CMD_CLEAR_UAV_FLOAT,
+                         reinterpret_cast<const D3D12DDI_RECT *>(payload + sizeof(c)));
          break;
       }
       case SGD12_CMD_DRAW: {
@@ -1675,7 +2117,7 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_COPY_BUFFER: {
          struct sgd12_copy_buf_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          if (c.dst && c.src && c.dst->cpu && c.src->cpu && c.bytes &&
              c.dst_off + c.bytes <= c.dst->size && c.src_off + c.bytes <= c.src->size) {
@@ -1686,7 +2128,7 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_COPY_TEXTURE: {
          struct sgd12_copy_tex_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          sgd12_do_copy_texture(st, &c);
          break;
@@ -1694,7 +2136,7 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_COPY_RESOURCE: {
          struct sgd12_copy_res_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          if (!c.dst || !c.src || !c.dst->pipe || !c.src->pipe)
             break;
@@ -1703,14 +2145,17 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
             if (c.dst->cpu && c.src->cpu && bytes)
                memmove(c.dst->cpu, c.src->cpu, (size_t)bytes);
          } else {
-            const unsigned mips = MIN2(c.dst->mip_levels, c.src->mip_levels);
+            const unsigned mips = MIN2(c.dst->pipe->last_level, c.src->pipe->last_level) + 1u;
             const unsigned layers = MIN2(c.dst->pipe->array_size, c.src->pipe->array_size);
-            for (unsigned mip = 0; mip < mips; ++mip) {
+            const unsigned planes = c.dst->chroma && c.src->chroma ? 2 : 1;
+            for (unsigned i = 0; i < mips * planes; ++i) {
+               struct pipe_resource *dst = sgd12_plane_texture(c.dst, i / mips), *src = sgd12_plane_texture(c.src, i / mips);
+               const unsigned mip = i % mips;
                struct pipe_box box = {};
-               box.width = u_minify(c.src->pipe->width0, mip);
-               box.height = u_minify(c.src->pipe->height0, mip);
-               box.depth = c.src->type == D3D12DDI_RT_TEXTURE3D ? u_minify(c.src->pipe->depth0, mip) : layers;
-               pipe->resource_copy_region(pipe, c.dst->pipe, mip, 0, 0, 0, c.src->pipe, mip, &box);
+               box.width = u_minify(src->width0, mip);
+               box.height = u_minify(src->height0, mip);
+               box.depth = c.src->type == D3D12DDI_RT_TEXTURE3D ? u_minify(src->depth0, mip) : layers;
+               pipe->resource_copy_region(pipe, dst, mip, 0, 0, 0, src, mip, &box);
             }
          }
          break;
@@ -1718,13 +2163,13 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_RESOLVE: {
          struct sgd12_resolve_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (sgd12_predicated_out(st))
+         if (st->predicated_out)
             break;
          if (!c.dst || !c.src || !c.dst->pipe || !c.src->pipe)
             break;
-         const unsigned dst_mip = c.dst_sub % MAX2(c.dst->mip_levels, 1u);
+         const unsigned dst_mip = sgd12_level(c.dst->pipe, c.dst_sub % MAX2(c.dst->mip_levels, 1u));
          const unsigned dst_layer = c.dst_sub / MAX2(c.dst->mip_levels, 1u);
-         const unsigned src_mip = c.src_sub % MAX2(c.src->mip_levels, 1u);
+         const unsigned src_mip = sgd12_level(c.src->pipe, c.src_sub % MAX2(c.src->mip_levels, 1u));
          const unsigned src_layer = c.src_sub / MAX2(c.src->mip_levels, 1u);
          struct pipe_blit_info blit = {};
          blit.dst.resource = c.dst->pipe;
@@ -1751,7 +2196,10 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
          blit.dst.box.depth = 1;
          blit.mask = PIPE_MASK_RGBA;
          blit.filter = PIPE_TEX_FILTER_NEAREST;
-         pipe->blit(pipe, &blit);
+         if (c.mode == D3D12DDI_RESOLVE_MODE_MIN || c.mode == D3D12DDI_RESOLVE_MODE_MAX)
+            sgd12_resolve_extreme(pipe, &blit, c.mode == D3D12DDI_RESOLVE_MODE_MIN);
+         else
+            pipe->blit(pipe, &blit);
          break;
       }
       case SGD12_CMD_BARRIER:
@@ -1761,15 +2209,14 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_BEGIN_QUERY: {
          struct sgd12_query_cmd c;
          memcpy(&c, payload, sizeof(c));
-         if (c.heap && c.index < c.heap->count &&
-             (c.type == D3D12DDI_QUERY_TYPE_OCCLUSION || c.type == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION)) {
-            if (st->active_query)
-               pipe->destroy_query(pipe, st->active_query);
-            st->active_query = pipe->create_query(pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0);
-            st->active_query_heap = c.heap;
-            st->active_query_index = c.index;
-            if (st->active_query)
-               pipe->begin_query(pipe, st->active_query);
+         unsigned type = 0;
+         unsigned index = 0;
+         if (!c.heap || c.index >= c.heap->count || !sgd12_query_matches(c.heap->type, c.type, &type, &index))
+            break;
+         struct pipe_query *query = pipe->create_query(pipe, type, index);
+         if (query) {
+            pipe->begin_query(pipe, query);
+            st->queries.push_back({ query, c.heap, c.index, c.type });
          }
          break;
       }
@@ -1783,20 +2230,26 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
             QueryPerformanceCounter(&qpc);
             uint64_t ts = (uint64_t)qpc.QuadPart;
             memcpy(c.heap->results + (size_t)c.index * c.heap->element_size, &ts, sizeof(ts));
-         } else if (st->active_query && st->active_query_heap == c.heap && st->active_query_index == c.index) {
-            pipe->end_query(pipe, st->active_query);
+            break;
+         }
+         for (auto it = st->queries.begin(); it != st->queries.end(); ++it) {
+            if (it->heap != c.heap || it->index != c.index || it->type != c.type)
+               continue;
+            pipe->end_query(pipe, it->query);
             union pipe_query_result res = {};
-            pipe->get_query_result(pipe, st->active_query, true, &res);
-            uint64_t val = c.type == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION ? (res.u64 ? 1ull : 0ull) : res.u64;
-            memcpy(c.heap->results + (size_t)c.index * c.heap->element_size, &val, sizeof(val));
-            pipe->destroy_query(pipe, st->active_query);
-            st->active_query = NULL;
+            if (pipe->get_query_result(pipe, it->query, true, &res))
+               sgd12_store_query(*it, res);
+            pipe->destroy_query(pipe, it->query);
+            st->queries.erase(it);
+            break;
          }
          break;
       }
       case SGD12_CMD_RESOLVE_QUERY: {
          struct sgd12_resolve_query_cmd c;
          memcpy(&c, payload, sizeof(c));
+         if (st->predicated_out)
+            break;
          if (c.heap && c.dst && c.dst->cpu && c.start < c.heap->count) {
             const uint32_t n = MIN2(c.count, c.heap->count - c.start);
             const size_t bytes = (size_t)n * c.heap->element_size;
@@ -1808,14 +2261,14 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
       case SGD12_CMD_SET_PREDICATION: {
          struct sgd12_pred_cmd c;
          memcpy(&c, payload, sizeof(c));
-         st->pred_buf = c.buf;
-         st->pred_offset = c.offset;
-         st->pred_op = c.op;
+         st->predicated_out = sgd12_predicate_holds(&c);
          break;
       }
       case SGD12_CMD_WRITE_IMMEDIATE: {
          const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 *params =
             reinterpret_cast<const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 *>(payload);
+         if (st->predicated_out)
+            break;
          for (unsigned i = 0; i < hdr.aux; ++i) {
             uint64_t off = 0;
             struct sgd12_resource *res = sgd12_lookup_buffer(st->queue->device, params[i].Dst, &off);
@@ -1830,14 +2283,34 @@ sgd12_execute_stream(struct sgd12_exec_state *st, const uint8_t *data, size_t si
    }
 }
 
+/* A released pipeline's shaders are deleted between two command buffers, and a new
+ * shader at the address of a bound one would never be bound. */
+static void
+sgd12_unbind_shaders(struct sgd12_queue *queue)
+{
+   cso_set_vertex_shader_handle(queue->cso, NULL);
+   cso_set_fragment_shader_handle(queue->cso, NULL);
+   cso_set_geometry_shader_handle(queue->cso, NULL);
+   if (queue->pipe->bind_tcs_state)
+      cso_set_tessctrl_shader_handle(queue->cso, NULL);
+   if (queue->pipe->bind_tes_state)
+      cso_set_tesseval_shader_handle(queue->cso, NULL);
+   if (queue->pipe->bind_compute_state)
+      queue->pipe->bind_compute_state(queue->pipe, NULL);
+}
+
 void
 sgd12_execute_buffer(struct sgd12_queue *queue, const uint8_t *data, size_t size)
 {
    struct sgd12_exec_state st;
    st.queue = queue;
    sgd12_execute_stream(&st, data, size);
-   if (st.active_query)
-      queue->pipe->destroy_query(queue->pipe, st.active_query);
+   for (const struct sgd12_active_query &active : st.queries) {
+      queue->pipe->end_query(queue->pipe, active.query);
+      queue->pipe->destroy_query(queue->pipe, active.query);
+   }
+   sgd12_release_stream_output(&st);
+   sgd12_unbind_shaders(queue);
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i)
       pipe_resource_reference(&st.fb.cbufs[i].texture, NULL);
    pipe_resource_reference(&st.fb.zsbuf.texture, NULL);

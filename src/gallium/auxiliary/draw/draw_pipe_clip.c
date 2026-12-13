@@ -184,22 +184,23 @@ interp(const struct clip_stage *clip,
     * Compute the t in screen-space instead of 3d space to use
     * for noperspective interpolation.
     *
-    * The points can be aligned with the X axis, so in that case try
-    * the Y.  When both points are at the same screen position, we can
-    * pick whatever value (the interpolated point won't be in front
-    * anyway), so just use the 3d t.
+    * The points can be aligned with an axis, so use the one along which
+    * they are further apart.  When both points are at the same screen
+    * position, we can pick whatever value (the interpolated point won't be
+    * in front anyway), so just use the 3d t.
     */
    if (clip->num_linear_attribs) {
       float t_nopersp = t;
-      /* find either in.x != out.x or in.y != out.y */
+      float distance = 0.0f;
       for (int k = 0; k < 2; k++) {
-         if (in->clip_pos[k] != out->clip_pos[k]) {
-            /* do divide by W, then compute linear interpolation factor */
-            float in_coord = in->clip_pos[k] / in->clip_pos[3];
-            float out_coord = out->clip_pos[k] / out->clip_pos[3];
-            float dst_coord = dst->clip_pos[k] / dst->clip_pos[3];
+         /* do divide by W, then compute linear interpolation factor */
+         const float in_coord = in->clip_pos[k] / in->clip_pos[3];
+         const float out_coord = out->clip_pos[k] / out->clip_pos[3];
+         const float dst_coord = dst->clip_pos[k] / dst->clip_pos[3];
+
+         if (fabsf(in_coord - out_coord) > distance) {
+            distance = fabsf(in_coord - out_coord);
             t_nopersp = (dst_coord - out_coord) / (in_coord - out_coord);
-            break;
          }
       }
       for (unsigned j = 0; j < clip->num_linear_attribs; j++) {

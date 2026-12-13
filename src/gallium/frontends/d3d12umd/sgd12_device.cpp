@@ -75,6 +75,7 @@ sgd12_get_caps(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *caps)
       D3D12DDI_SHADER_CAPS_0084 shader = {};
       shader.MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_NONE;
       shader.DoubleOps = TRUE;
+      shader.TypedUAVLoadAdditionalFormats = TRUE;
       shader.WaveLaneCountMin = 4;
       shader.WaveLaneCountMax = 4;
       shader.TotalLaneCount = 4;
@@ -221,6 +222,12 @@ sgd12_check_format_support(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *ca
    bool supported = false;
 
    *caps = 0;
+   if (format == DXGI_FORMAT_NV12) {
+      *caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER |
+              D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
+              D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+      return;
+   }
    if (FormatTranslate(format, false) == PIPE_FORMAT_NONE && FormatTranslate(format, true) == PIPE_FORMAT_NONE) {
       *caps = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
       return;
@@ -237,11 +244,10 @@ sgd12_check_format_support(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *ca
       supported = true;
       *caps |= D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
    }
-   /* The extended-range display format never has typed unordered access. */
-   if (format != DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM &&
+   if (FormatAllowsTypedStore(format) &&
        FormatTranslateSupported(screen, format, false, PIPE_TEXTURE_2D, 0, PIPE_BIND_SHADER_IMAGE) != PIPE_FORMAT_NONE) {
       supported = true;
-      *caps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+      *caps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES | D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS;
    }
    if (FormatTranslateSupported(screen, format, false, PIPE_BUFFER, 0, PIPE_BIND_VERTEX_BUFFER) != PIPE_FORMAT_NONE) {
       supported = true;
@@ -270,7 +276,7 @@ sgd12_check_multisample_quality_levels(D3D12DDI_HDEVICE handle, DXGI_FORMAT form
       return;
    }
    /* Tiled resources are not offered, so none of them is multisampled either. */
-   if (!samples || (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE))
+   if (!samples || !FormatMultisamples(format) || (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE))
       return;
    const bool depth = util_format_is_depth_or_stencil(FormatTranslate(format, true));
    if (FormatTranslateSupported(screen, format, depth, PIPE_TEXTURE_2D, samples,

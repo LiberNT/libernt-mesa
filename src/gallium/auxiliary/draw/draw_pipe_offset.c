@@ -116,9 +116,14 @@ do_offset_tri(struct draw_stage *stage,
     * Note: we're applying the offset and clamping per-vertex.
     * Ideally, the offset is applied per-fragment prior to fragment shading.
     */
-   v0[2] = SATURATE(v0[2] + zoffset);
-   v1[2] = SATURATE(v1[2] + zoffset);
-   v2[2] = SATURATE(v2[2] + zoffset);
+   v0[2] += zoffset;
+   v1[2] += zoffset;
+   v2[2] += zoffset;
+   if (!stage->draw->rasterizer->offset_units_exact) {
+      v0[2] = SATURATE(v0[2]);
+      v1[2] = SATURATE(v1[2]);
+      v2[2] = SATURATE(v2[2]);
+   }
 
    stage->next->tri(stage->next, header);
 }
@@ -185,7 +190,8 @@ offset_first_tri(struct draw_stage *stage,
       if (stage->draw->floating_point_depth) {
          offset->units = (float) rast->offset_units;
       } else {
-         offset->units = (float) (rast->offset_units * stage->draw->mrd * 2);
+         offset->units = (float) (rast->offset_units * stage->draw->mrd *
+                                  (rast->offset_units_exact ? 1 : 2));
       }
    } else {
       offset->scale = 0.0f;

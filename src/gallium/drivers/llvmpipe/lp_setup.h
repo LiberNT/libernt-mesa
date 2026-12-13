@@ -146,6 +146,9 @@ lp_setup_set_rasterizer_discard(struct lp_setup_context *setup,
                                 bool rasterizer_discard);
 
 void
+lp_setup_set_whole_pixels(struct lp_setup_context *setup, bool whole_pixels);
+
+void
 lp_setup_set_vertex_info(struct lp_setup_context *setup,
                          struct vertex_info *info);
 

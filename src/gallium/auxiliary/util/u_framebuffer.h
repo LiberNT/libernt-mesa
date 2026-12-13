@@ -63,6 +63,9 @@ util_framebuffer_get_num_layers(const struct pipe_framebuffer_state *fb);
 extern unsigned
 util_framebuffer_get_num_samples(const struct pipe_framebuffer_state *fb);
 
+extern unsigned
+util_framebuffer_get_raster_samples(const struct pipe_framebuffer_state *fb);
+
 
 extern void
 util_sample_locations_flip_y(struct pipe_screen *screen, unsigned fb_height,

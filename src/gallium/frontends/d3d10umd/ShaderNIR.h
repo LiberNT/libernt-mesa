@@ -14,6 +14,16 @@ struct Device;
 struct Shader;
 struct pipe_stream_output_info;
 
+#define D3D10UMD_MAX_STREAMS          4u
+#define D3D10UMD_MAX_STREAM_REGISTERS 32u
+
+/* The streams of a geometry shader. Without output_streams every output belongs to the first stream. */
+struct shader_streams
+{
+   const UINT *output_streams;
+   unsigned rasterized;
+};
+
 bool
 ShaderShouldUseNIR(const UINT *pShaderCode);
 
@@ -23,7 +33,8 @@ ShaderCompileNIR(Device *pDevice,
                  mesa_shader_stage stage,
                  const UINT *pShaderCode,
                  const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
-                 const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pTessSignatures);
+                 const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pTessSignatures,
+                 const struct shader_streams *pStreams);
 
 void *
 ShaderCreatePipeStateFromNIR(Device *pDevice,

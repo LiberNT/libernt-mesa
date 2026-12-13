@@ -43,6 +43,8 @@
 
 struct lp_line_info {
 
+   float x1;
+   float y1;
    float dx;
    float dy;
    float oneoverarea;
@@ -93,8 +95,8 @@ linear_coef(struct lp_setup_context *setup,
    info->dadx[slot][i] = dadx;
    info->dady[slot][i] = dady;
    info->a0[slot][i] = (a1 -
-                        (dadx * (info->v1[0][0] - setup->pixel_offset) +
-                         dady * (info->v1[0][1] - setup->pixel_offset)));
+                        (dadx * (info->x1 - setup->pixel_offset) +
+                         dady * (info->y1 - setup->pixel_offset)));
 }
 
 
@@ -124,8 +126,8 @@ perspective_coef(struct lp_setup_context *setup,
    info->dadx[slot][i] = dadx;
    info->dady[slot][i] = dady;
    info->a0[slot][i] = (a1 -
-                        (dadx * (info->v1[0][0] - setup->pixel_offset) +
-                         dady * (info->v1[0][1] - setup->pixel_offset)));
+                        (dadx * (info->x1 - setup->pixel_offset) +
+                         dady * (info->y1 - setup->pixel_offset)));
 }
 
 
@@ -241,6 +243,13 @@ subpixel_snap(float a)
 }
 
 
+static inline float
+subpixel_position(float a)
+{
+   return subpixel_snap(a) * (1.0f / FIXED_ONE);
+}
+
+
 /**
  * Print line vertex attribs (for debug).
  */
@@ -276,6 +285,76 @@ static inline float
 fracf(float f)
 {
    return f - floorf(f);
+}
+
+
+/* The diamond around a pixel centre holds its two lower edges and the corner
+ * between them, and the right corner for a line closer to vertical.
+ */
+static bool
+in_diamond(int x, int y, bool y_major)
+{
+   const int half = FIXED_ONE / 2;
+
+   return (y_major && x == half && y == 0) ||
+          (x + y <= half && y - x <= half && x - y < half && -x - y < half);
+}
+
+
+static int
+ceil_div(int64_t a, int64_t b)
+{
+   assert(b > 0);
+   return (int)(a > 0 ? (a + b - 1) / b : a / b);
+}
+
+
+/**
+ * The pixels of an aliased line one pixel wide: those whose diamond it leaves.
+ * Every step along the major axis lights one pixel, the line passes its centre
+ * within half a pixel.
+ *
+ * \param start, end  in fixed point, relative to the centre of pixel 0,0, as
+ *                    major and minor coordinate
+ * \param first, last the range of pixels along the major axis, and their
+ *                    position on the minor axis
+ */
+static bool
+aliased_line_span(const int start[2], const int end[2], bool y_major,
+                  int first[2], int last[2])
+{
+   const int half = FIXED_ONE / 2;
+   const int dmajor = end[0] - start[0], dminor = end[1] - start[1];
+   const int64_t length = abs(dmajor);
+   const int lowest = ceil_div((int64_t)MIN2(start[0], end[0]) - half, FIXED_ONE);
+   const int highest = -ceil_div(-((int64_t)MAX2(start[0], end[0]) + half), FIXED_ONE);
+   bool any = false;
+
+   assert(length && length >= abs(dminor));
+   for (int major = lowest; major <= highest; major++) {
+      const int s = start[0] - major * FIXED_ONE, e = end[0] - major * FIXED_ONE;
+      const int64_t crossing = start[1] * length +
+                               (int64_t)-s * (dmajor > 0 ? dminor : -dminor);
+      const int minor = ceil_div(crossing - half * length, FIXED_ONE * length);
+      const int s_minor = start[1] - minor * FIXED_ONE;
+      const int e_minor = end[1] - minor * FIXED_ONE;
+      const bool in_start = y_major ? in_diamond(s_minor, s, true) : in_diamond(s, s_minor, false);
+      const bool in_end = y_major ? in_diamond(e_minor, e, true) : in_diamond(e, e_minor, false);
+
+      if (!in_end && (in_start || (s < 0) != (e < 0))) {
+         if (!any) {
+            first[0] = major;
+            first[1] = minor;
+         }
+         last[0] = major;
+         last[1] = minor;
+         any = true;
+         /* Only the ends of the line need the test */
+         if (major < highest - 2 && major > lowest + 1)
+            major = highest - 3;
+      }
+   }
+   return any;
 }
 
 
@@ -321,8 +400,10 @@ try_setup_line(struct lp_setup_context *setup,
       layer = MIN2(layer, scene->fb_max_layer);
    }
 
-   float dx = v1[0][0] - v2[0][0];
-   float dy = v1[0][1] - v2[0][1];
+   const float x1 = subpixel_position(v1[0][0]);
+   const float y1 = subpixel_position(v1[0][1]);
+   const float dx = x1 - subpixel_position(v2[0][0]);
+   const float dy = y1 - subpixel_position(v2[0][1]);
    const float area = dx * dx + dy * dy;
    if (area == 0) {
       LP_COUNT(nr_culled_tris);
@@ -331,15 +412,80 @@ try_setup_line(struct lp_setup_context *setup,
 
    struct lp_line_info info;
    info.oneoverarea = 1.0f / area;
+   info.x1 = x1;
+   info.y1 = y1;
    info.dx = dx;
    info.dy = dy;
    info.v1 = v1;
    info.v2 = v2;
 
-   const float pixel_offset = setup->pixel_offset;
+   const float pixel_offset = setup->raster_offset;
 
    int x[4], y[4];
-   if (setup->rectangular_lines) {
+   const bool aliased = !setup->rectangular_lines && !setup->sample_coverage &&
+                        util_iround(width) == 1;
+   int first[2], last[2];
+   bool y_major = false;
+
+   if (aliased) {
+      /* GL counts rows from the bottom, which turns the diamond over */
+      const int flip = setup->bottom_edge_rule ? -1 : 1;
+      const int sx = subpixel_snap(v1[0][0] - pixel_offset);
+      const int sy = subpixel_snap(v1[0][1] - pixel_offset);
+      const int ex = subpixel_snap(v2[0][0] - pixel_offset);
+      const int ey = subpixel_snap(v2[0][1] - pixel_offset);
+
+      y_major = abs(ey - sy) > abs(ex - sx);
+      const int start[2] = { y_major ? sy * flip : sx, y_major ? sx : sy * flip };
+      const int end[2] = { y_major ? ey * flip : ex, y_major ? ex : ey * flip };
+
+      if (start[0] == end[0] || !aliased_line_span(start, end, y_major, first, last)) {
+         LP_COUNT(nr_culled_tris);
+         return true;
+      }
+      if (flip < 0) {
+         if (y_major) {
+            const int top = -last[0], top_x = last[1];
+            last[0] = -first[0];
+            last[1] = first[1];
+            first[0] = top;
+            first[1] = top_x;
+         } else {
+            first[1] = -first[1];
+            last[1] = -last[1];
+         }
+      }
+
+      if (y_major) {
+         const float dxdy = dx / dy;
+         const bool down = ey > sy;
+
+         info.dx = 0.0f;
+         info.dy *= 1.0f + dxdy * dxdy;
+         x[0] = (down ? sx : ex) - FIXED_ONE / 2;
+         x[1] = (down ? ex : sx) - FIXED_ONE / 2;
+         x[2] = (down ? ex : sx) + FIXED_ONE / 2;
+         x[3] = (down ? sx : ex) + FIXED_ONE / 2;
+         y[0] = y[3] = down ? sy : ey;
+         y[1] = y[2] = down ? ey : sy;
+         if (!down)
+            SWAP(v1, v2);
+      } else {
+         const float dydx = dy / dx;
+         const bool right = ex > sx;
+
+         info.dx *= 1.0f + dydx * dydx;
+         info.dy = 0.0f;
+         x[0] = x[3] = right ? ex : sx;
+         x[1] = x[2] = right ? sx : ex;
+         y[0] = (right ? ey : sy) - FIXED_ONE / 2;
+         y[1] = (right ? sy : ey) - FIXED_ONE / 2;
+         y[2] = (right ? sy : ey) + FIXED_ONE / 2;
+         y[3] = (right ? ey : sy) + FIXED_ONE / 2;
+         if (right)
+            SWAP(v1, v2);
+      }
+   } else if (setup->rectangular_lines) {
       float scale = (setup->line_width * 0.5f) / sqrtf(area);
       int tx = subpixel_snap(-dy * scale);
       int ty = subpixel_snap(+dx * scale);
@@ -573,7 +719,14 @@ try_setup_line(struct lp_setup_context *setup,
 
    /* Bounding rectangle (in pixels) */
    struct u_rect bbox, bboxpos;
-   {
+   if (aliased) {
+      const int minor0 = MIN2(first[1], last[1]), minor1 = MAX2(first[1], last[1]);
+
+      bbox.x0 = y_major ? minor0 : first[0];
+      bbox.x1 = y_major ? minor1 : last[0];
+      bbox.y0 = y_major ? first[0] : minor0;
+      bbox.y1 = y_major ? last[0] : minor1;
+   } else {
       /* Yes this is necessary to accurately calculate bounding boxes
        * with the two fill-conventions we support.  GL (normally) ends
        * up needing a bottom-left fill convention, which requires
@@ -645,6 +798,16 @@ try_setup_line(struct lp_setup_context *setup,
    plane[2].dcdx = y[2] - y[3];
    plane[3].dcdx = y[3] - y[0];
 
+   int cap[2][2] = { { x[1], y[1] }, { x[3], y[3] } };
+   if (aliased) {
+      /* The long edges keep the direction of the line; the short ones pass
+       * halfway between the last pixel and the next. */
+      const unsigned axis = y_major ? 1 : 0;
+
+      cap[0][axis] = (y_major ? last[0] : first[0]) * FIXED_ONE + (y_major ? 1 : -1) * FIXED_ONE / 2;
+      cap[1][axis] = (y_major ? first[0] : last[0]) * FIXED_ONE - (y_major ? 1 : -1) * FIXED_ONE / 2;
+   }
+
    if (draw_will_inject_frontface(lp_context->draw) &&
        setup->face_slot > 0) {
       line->inputs.frontfacing = v1[setup->face_slot][0];
@@ -676,11 +839,17 @@ try_setup_line(struct lp_setup_context *setup,
       /* half-edge constants, will be iterated over the whole render
        * target.
        */
-      plane[i].c = IMUL64(plane[i].dcdx, x[i]) - IMUL64(plane[i].dcdy, y[i]);
+      const int px = i & 1 ? cap[i / 2][0] : x[i];
+      const int py = i & 1 ? cap[i / 2][1] : y[i];
+      plane[i].c = IMUL64(plane[i].dcdx, px) - IMUL64(plane[i].dcdy, py);
 
+      if (aliased) {
+         /* a centre on the lower edge of the diamond above belongs to it */
+         if (i == (y_major || !setup->bottom_edge_rule ? 0 : 2))
+            plane[i].c++;
       /* correct for top-left vs. bottom-left fill convention.
        */
-      if (plane[i].dcdx < 0) {
+      } else if (plane[i].dcdx < 0) {
          /* both fill conventions want this - adjust for left edges */
          plane[i].c++;
       } else if (plane[i].dcdx == 0) {

@@ -67,7 +67,7 @@ struct d3d12_compute_transform_key
          struct {
             uint16_t offset;
             uint16_t size;
-         } ranges[PIPE_MAX_SO_OUTPUTS];
+         } ranges[PIPE_MAX_SO_OUTPUTS * PIPE_MAX_VERTEX_STREAMS];
       } fake_so_buffer_copy_back;
 
       struct {

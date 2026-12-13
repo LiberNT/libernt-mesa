@@ -98,10 +98,25 @@ struct sgd12_resource
    uint64_t size;
    uint8_t *cpu;
    struct pipe_resource *pipe;
+   struct pipe_resource *chroma;
    SRWLOCK view_lock;
    struct sgd12_view *views;
    bool mapped_va;
 };
+
+/* The planes of a depth buffer share one texture, those of a video format do not */
+static inline struct pipe_resource *
+sgd12_plane_texture(const struct sgd12_resource *resource, unsigned plane)
+{
+   assert(plane < 2);
+   return plane && resource->chroma ? resource->chroma : resource->pipe;
+}
+
+static inline unsigned
+sgd12_level(const struct pipe_resource *texture, unsigned mip)
+{
+   return MIN2(mip, (unsigned)texture->last_level);
+}
 
 enum sgd12_descriptor_type
 {
@@ -206,6 +221,10 @@ struct sgd12_shader
    nir_shader *nir;
    struct pipe_stream_output_info so_info;
    bool has_so;
+   bool passthrough;
+   bool no_rasterized_stream;
+   uint8_t rasterized_stream;
+   uint8_t output_slots[D3D10UMD_MAX_STREAMS][D3D10UMD_MAX_STREAM_REGISTERS];
    unsigned tess_output_prim;
    unsigned tess_partitioning;
    std::vector<struct sgd12_binding> bindings;
@@ -218,7 +237,11 @@ struct sgd12_shader
 
 struct sgd12_blend_state { struct pipe_blend_state state; bool alpha_to_coverage; };
 struct sgd12_depth_stencil_state { struct pipe_depth_stencil_alpha_state state; };
-struct sgd12_rasterizer_state { struct pipe_rasterizer_state state; };
+struct sgd12_rasterizer_state
+{
+   struct pipe_rasterizer_state state;
+   uint8_t forced_samples;
+};
 
 struct sgd12_element_layout
 {
@@ -228,6 +251,9 @@ struct sgd12_element_layout
 struct sgd12_pipeline_state
 {
    struct sgd12_shader *shaders[SGD12_STAGES];
+   struct sgd12_shader *variant;
+   bool rasterizer_discard;
+   uint8_t rasterized_stream;
    struct sgd12_root_signature *root_signature;
    struct sgd12_blend_state *blend;
    struct sgd12_depth_stencil_state *depth_stencil;
@@ -296,6 +322,8 @@ struct sgd12_queue
    uint64_t completed_sequence;
    struct pipe_context *pipe;
    struct cso_context *cso;
+   void *empty_fs;
+   struct pipe_stream_output_target *empty_so_target;
    struct u_upload_mgr *upload;
    HANDLE thread;
    SRWLOCK submit_lock;

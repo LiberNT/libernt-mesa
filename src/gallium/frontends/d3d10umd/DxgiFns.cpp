@@ -34,6 +34,7 @@
 
 #include "DxgiFns.h"
 #include "Format.h"
+#include "Order.h"
 #include "State.h"
 
 #include "Debug.h"
@@ -70,6 +71,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    struct Device *device = CastDevice(pPresentData->hDevice);
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
 
+   OrderFinish(device);
    d3d10_finish_present(device->pipe);
 
    if (device->pDXGIBaseCallbacks &&
@@ -211,6 +213,7 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
       return E_INVALIDARG;
 
    Device *device = CastDevice(RotateResourceIdentities->hDevice);
+   OrderFinish(device);
    if (!device || !device->pipe)
       return E_INVALIDARG;
    struct pipe_context *pipe = device->pipe;
@@ -254,7 +257,7 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
    if (device->fb.nr_cbufs || device->fb.zsbuf.texture)
       pipe->set_framebuffer_state(pipe, &device->fb);
    for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage)
-      device->sampler_views_dirty[stage] = true;
+      device->sampler_views_dirty[stage] = device->uavs_dirty[stage] = true;
    if (!rotated)
       return DXGI_ERROR_UNSUPPORTED;
 
@@ -296,6 +299,7 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
    LOG_ENTRYPOINT();
 
    struct Device *device = CastDevice(Blt->hDevice);
+   OrderFinish(device);
    struct pipe_context *pipe = device->pipe;
    Resource *pSrcResource = CastResource(Blt->hSrcResource);
    Resource *pDstResource = CastResource(Blt->hDstResource);

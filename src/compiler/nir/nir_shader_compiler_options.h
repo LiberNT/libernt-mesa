@@ -745,6 +745,9 @@ typedef struct nir_shader_compiler_options {
    /** Backend supports atomic isub. */
    bool has_atomic_isub;
 
+   /** Backend supports nir_intrinsic_load_rasterization_samples_amd in fragment shaders. */
+   bool has_rasterization_samples;
+
    /** Backend supports atomic load/store. */
    bool has_atomic_load_store;
 

@@ -114,6 +114,7 @@ if(MESA_LIBERNT_SOURCE_DIR)
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/DxgiFns.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Format.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/InputAssembly.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Order.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/OutputMerger.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Query.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Rasterizer.cpp"

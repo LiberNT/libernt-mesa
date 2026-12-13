@@ -35,6 +35,7 @@
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
 #include "ShaderParse.h"
+#include "ShaderNIR.h"
 
 #define SUPPORT_MSAA 1
 #define SUPPORT_D3D10_1 0
@@ -56,6 +57,15 @@ CastAdapter(D3D10DDI_HADAPTER hAdapter)
 struct nir_shader;
 struct UnorderedAccessView;
 
+/* The unordered access views a shader names, in the order of its image slots, and those whose counter it uses. */
+struct Shader_uav_map
+{
+   unsigned count;
+   unsigned counter_count;
+   unsigned char slots[D3D11_1_UAV_SLOT_COUNT];
+   unsigned char counters[D3D11_1_UAV_SLOT_COUNT];
+};
+
 struct Shader
 {
    void *handle;
@@ -70,18 +80,24 @@ struct Shader
    unsigned num_vs_inputs;
    struct pipe_shader_state state;
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
-   bool output_resolved;
+   uint8_t output_slots[D3D10UMD_MAX_STREAMS][D3D10UMD_MAX_STREAM_REGISTERS];
+   uint8_t rasterized_stream;
    bool position_checked;
    bool writes_position;
+   bool writes_sample_mask;
    bool no_rasterized_stream;
    unsigned clip_distances;
    struct Shader_resource_map resources;
+   struct Shader_uav_map uavs;
 };
 
 struct Query;
 struct RasterizerState;
+struct BlendState;
 struct ElementLayout;
 struct ShaderResourceView;
+
+struct Order;
 
 struct Device
 {
@@ -107,9 +123,10 @@ struct Device
    void *empty_vs;
 
    void *default_blend_state;
+   BlendState *bound_blend;
    void *default_depth_stencil_state;
    void *default_rasterizer_state;
-   void *default_rasterizer_variants[2][2][PIPE_MAX_CLIP_PLANES + 1];
+   void *default_rasterizer_variants[D3D10UMD_MAX_STREAMS][2][2][PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state default_rasterizer_desc;
    struct RasterizerState *bound_rasterizer;
    void *bound_rasterizer_handle;
@@ -128,7 +145,8 @@ struct Device
    unsigned patch_vertices;
 
    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
-   struct pipe_stream_output_target *draw_so_target;
+   struct pipe_stream_output_target *empty_so_target;
+   struct Resource *vertex_source;
    Shader *bound_empty_gs;
    Shader *bound_vs;
    Shader *bound_hs;
@@ -138,13 +156,16 @@ struct Device
    Shader *bound_cs;
    void *bound_ds_handle;
    bool sampler_views_dirty[MESA_SHADER_STAGES];
-   UnorderedAccessView *ps_uavs[8];
-   UnorderedAccessView *cs_uavs[8];
-   bool ps_uavs_dirty;
-   bool cs_uavs_dirty;
-   Shader *so_variant_vs;
+   UnorderedAccessView *graphics_uavs[D3D11_1_UAV_SLOT_COUNT];
+   UnorderedAccessView *compute_uavs[D3D11_1_UAV_SLOT_COUNT];
+   bool uavs_dirty[MESA_SHADER_STAGES];
+   unsigned bound_images[MESA_SHADER_STAGES];
+   unsigned bound_counters[MESA_SHADER_STAGES];
+   Shader *so_variant_shader;
    Shader *so_variant_gs;
    void *so_variant_handle;
+   unsigned so_variant_prim;
+   unsigned so_variant_partitioning;
    bool gs_bound;
    bool ps_bound;
 
@@ -160,6 +181,8 @@ struct Device
 
    HANDLE hDevice;
    HANDLE hContext;
+   struct Order *order;
+   DWORD order_thread;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -213,9 +236,22 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
 {
    if (FAILED(hr)) {
       Device *pDevice = CastDevice(hDevice);
+      /* The runtime takes an error as the result of the call it is making. */
+      if (pDevice->order_thread && pDevice->order_thread == GetCurrentThreadId()) {
+         DebugPrintf("a call kept behind a fence failed with 0x%08lx\n", (unsigned long)hr);
+         return;
+      }
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }
+
+
+/* Both planes of a mapped 4:2:0 subresource in the one image the runtime sees. */
+struct PlanarMap
+{
+   uint8_t *data;
+   bool write;
+};
 
 
 struct Resource
@@ -229,11 +265,15 @@ struct Resource
    D3DKMT_HANDLE allocation;
    HANDLE runtime_resource;
    struct pipe_resource *resource;
+   struct pipe_resource *chroma;
    struct pipe_transfer **transfers;
    void **maps;
+   struct PlanarMap *planar_maps;
    struct pipe_stream_output_target *so_target;
    float min_lod;
    ShaderResourceView *srvs_head;
+   int deferred;
+   void *discarded;
 };
 
 
@@ -241,6 +281,16 @@ static inline Resource *
 CastResource(D3D10DDI_HRESOURCE hResource)
 {
    return static_cast<Resource *>(hResource.pDrvPrivate);
+}
+
+
+static inline struct pipe_resource *
+PlaneOfView(const Resource *pResource, DXGI_FORMAT Format)
+{
+   if (!pResource)
+      return NULL;
+   return pResource->chroma && (Format == DXGI_FORMAT_R8G8_UNORM || Format == DXGI_FORMAT_R8G8_UINT) ?
+      pResource->chroma : pResource->resource;
 }
 
 
@@ -327,6 +377,7 @@ CastPipeDepthStencilView(D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView)
 struct BlendState
 {
    void *handle;
+   void *plain_handle;
 };
 
 
@@ -369,9 +420,10 @@ CastPipeDepthStencilState(D3D10DDI_HDEPTHSTENCILSTATE hDepthStencilState)
 struct RasterizerState
 {
    void *handle;
-   void *variants[2][2][PIPE_MAX_CLIP_PLANES + 1];
+   void *variants[D3D10UMD_MAX_STREAMS][2][2][PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state state;
    bool user_scissor;
+   uint8_t forced_samples;
 };
 
 
@@ -408,7 +460,6 @@ CastPipeShader(D3D10DDI_HSHADER hShader)
 struct ElementLayout
 {
    struct cso_velems_state state;
-   uint32_t constant_mask;
    uint8_t input_registers[PIPE_MAX_ATTRIBS];
    Shader *cached_nir_vs;
    struct cso_velems_state nir_velems;
@@ -528,6 +579,8 @@ struct Query
    struct pipe_query *handle;
    INT SeqNo;
    UINT GetDataCount;
+   int deferred;
+   bool begun;
 
    D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS Statistics;
 

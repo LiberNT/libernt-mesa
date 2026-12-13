@@ -191,6 +191,9 @@ struct lp_jit_thread_data
       uint32_t viewport_index;
       uint32_t view_index;
    } raster_state;
+
+   /* Coverage of samples 8 to 15, valid only at a forced count of 16. */
+   uint64_t high_mask[LP_RASTER_MASKS - 2];
 };
 
 
@@ -200,6 +203,7 @@ enum {
    LP_JIT_THREAD_DATA_PS_INVOCATIONS,
    LP_JIT_THREAD_DATA_RASTER_STATE_VIEWPORT_INDEX,
    LP_JIT_THREAD_DATA_RASTER_STATE_VIEW_INDEX,
+   LP_JIT_THREAD_DATA_HIGH_MASK,
    LP_JIT_THREAD_DATA_COUNT
 };
 
@@ -217,6 +221,9 @@ enum {
    lp_build_struct_get2(_gallivm, _type, _ptr, \
                         LP_JIT_THREAD_DATA_RASTER_STATE_VIEWPORT_INDEX, \
                         "raster_state.viewport_index")
+
+#define lp_jit_thread_data_high_mask(_gallivm, _type, _ptr) \
+   lp_build_struct_get_ptr2(_gallivm, _type, _ptr, LP_JIT_THREAD_DATA_HIGH_MASK, "high_mask")
 
 #define lp_jit_thread_data_raster_state_view_index(_gallivm, _type, _ptr) \
    lp_build_struct_get2(_gallivm, _type, _ptr, \

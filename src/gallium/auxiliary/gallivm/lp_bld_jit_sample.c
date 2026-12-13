@@ -307,21 +307,45 @@ lp_bld_llvm_sampler_soa_emit_fetch_texel(const struct lp_build_sampler_soa *base
    }
 #endif
 
-   if (params->texture_index_offset) {
-      LLVMValueRef unit =
-         LLVMBuildAdd(builder, params->texture_index_offset,
-                      lp_build_const_int32(gallivm, texture_index), "");
+   if (params->texture_index_offset || params->sampler_index_offset) {
+      const struct lp_sampler_static_state *static_state = sampler->dynamic_state.static_state;
+      const unsigned first_texture = params->texture_index_offset ? 0 : texture_index;
+      const unsigned last_texture = params->texture_index_offset ? sampler->nr_samplers : texture_index + 1;
+      const unsigned first_sampler = params->sampler_index_offset ? 0 : sampler_index;
+      const unsigned last_sampler = params->sampler_index_offset ? MIN2(sampler->nr_samplers, PIPE_MAX_SAMPLERS) : sampler_index + 1;
+
+      LLVMValueRef texture_unit = lp_build_const_int32(gallivm, texture_index);
+      if (params->texture_index_offset)
+         texture_unit = LLVMBuildAdd(builder, texture_unit, params->texture_index_offset, "");
+
+      LLVMValueRef sampler_unit = lp_build_const_int32(gallivm, sampler_index);
+      if (params->sampler_index_offset)
+         sampler_unit = LLVMBuildAdd(builder, sampler_unit, params->sampler_index_offset, "");
+
+      LLVMValueRef sampler_valid = LLVMBuildICmp(builder, LLVMIntULT, sampler_unit,
+                                                 lp_build_const_int32(gallivm, PIPE_MAX_SAMPLERS), "");
+      LLVMValueRef texture_valid = LLVMBuildICmp(builder, LLVMIntULT, texture_unit,
+                                                 lp_build_const_int32(gallivm, PIPE_MAX_SHADER_SAMPLER_VIEWS), "");
+      LLVMValueRef unit = LLVMBuildMul(builder, texture_unit,
+                                       lp_build_const_int32(gallivm, PIPE_MAX_SAMPLERS), "");
+      unit = LLVMBuildAdd(builder, unit, sampler_unit, "");
+      unit = LLVMBuildSelect(builder, LLVMBuildAnd(builder, sampler_valid, texture_valid, ""), unit,
+                             lp_build_const_int32(gallivm, -1), "");
 
       struct lp_build_sample_array_switch switch_info;
       memset(&switch_info, 0, sizeof(switch_info));
       lp_build_sample_array_init_soa(&switch_info, gallivm, params, unit,
-                                     0, sampler->nr_samplers);
-      // build the switch cases
-      for (unsigned i = 0; i < sampler->nr_samplers; i++) {
-         lp_build_sample_array_case_soa(&switch_info, i,
-                                        &sampler->dynamic_state.static_state[i].texture_state,
-                                        &sampler->dynamic_state.static_state[i].sampler_state,
-                                        &sampler->dynamic_state.base);
+                                     (last_texture - first_texture) * (last_sampler - first_sampler));
+      /* Reads of unbound textures return zero, like those without a case. */
+      for (unsigned t = first_texture; t < last_texture; t++) {
+         if (static_state[t].texture_state.format == PIPE_FORMAT_NONE)
+            continue;
+         for (unsigned s = first_sampler; s < last_sampler; s++) {
+            lp_build_sample_array_case_soa(&switch_info, t * PIPE_MAX_SAMPLERS + s, t, s,
+                                           &static_state[t].texture_state,
+                                           &static_state[s].sampler_state,
+                                           &sampler->dynamic_state.base);
+         }
       }
       lp_build_sample_array_fini_soa(&switch_info);
    } else {
@@ -330,6 +354,62 @@ lp_bld_llvm_sampler_soa_emit_fetch_texel(const struct lp_build_sampler_soa *base
                           &sampler->dynamic_state.base,
                           gallivm, params);
    }
+}
+
+
+/**
+ * Fetch the size of the texture or image that a dynamic index selects.
+ */
+static void
+lp_build_size_query_indexed(struct gallivm_state *gallivm,
+                            const struct lp_static_texture_state *static_state,
+                            size_t stride, unsigned count,
+                            struct lp_sampler_dynamic_state *dynamic_state,
+                            const struct lp_sampler_size_query_params *params)
+{
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMTypeRef type = lp_build_vec_type(gallivm, params->int_type);
+   struct lp_sampler_size_query_params unit_params = *params;
+   LLVMValueRef sizes[4], result[4];
+
+   for (unsigned i = 0; i < ARRAY_SIZE(result); i++) {
+      result[i] = lp_build_alloca(gallivm, type, "");
+      LLVMBuildStore(builder, LLVMConstNull(type), result[i]);
+   }
+
+   LLVMValueRef unit = LLVMBuildAdd(builder, params->texture_unit_offset,
+                                    lp_build_const_int32(gallivm, params->texture_unit), "");
+   LLVMBasicBlockRef merge_block = lp_build_insert_new_block(gallivm, "sizemerge");
+   LLVMValueRef switch_ref = LLVMBuildSwitch(builder, unit, merge_block, count);
+
+   unit_params.texture_unit_offset = NULL;
+   unit_params.sizes_out = sizes;
+
+   for (unsigned i = 0; i < count; i++) {
+      const struct lp_static_texture_state *state =
+         (const struct lp_static_texture_state *)((const char *)static_state + i * stride);
+
+      /* Unbound views have no size. */
+      if (state->format == PIPE_FORMAT_NONE)
+         continue;
+
+      LLVMBasicBlockRef block = lp_build_insert_new_block(gallivm, "size");
+      LLVMAddCase(switch_ref, lp_build_const_int32(gallivm, i), block);
+      LLVMPositionBuilderAtEnd(builder, block);
+
+      memset(sizes, 0, sizeof(sizes));
+      unit_params.texture_unit = i;
+      lp_build_size_query_soa(gallivm, state, dynamic_state, &unit_params);
+      for (unsigned chan = 0; chan < ARRAY_SIZE(sizes); chan++) {
+         if (sizes[chan])
+            LLVMBuildStore(builder, sizes[chan], result[chan]);
+      }
+      LLVMBuildBr(builder, merge_block);
+   }
+
+   LLVMPositionBuilderAtEnd(builder, merge_block);
+   for (unsigned i = 0; i < ARRAY_SIZE(result); i++)
+      params->sizes_out[i] = LLVMBuildLoad2(builder, type, result[i], "");
 }
 
 
@@ -416,6 +496,14 @@ lp_bld_llvm_sampler_soa_emit_size_query(const struct lp_build_sampler_soa *base,
    struct lp_bld_llvm_sampler_soa *sampler = (struct lp_bld_llvm_sampler_soa *)base;
 
    assert(params->texture_unit < PIPE_MAX_SHADER_SAMPLER_VIEWS);
+
+   if (params->texture_unit_offset) {
+      lp_build_size_query_indexed(gallivm,
+                                  &sampler->dynamic_state.static_state[0].texture_state,
+                                  sizeof(*sampler->dynamic_state.static_state),
+                                  sampler->nr_samplers, &sampler->dynamic_state.base, params);
+      return;
+   }
 
    lp_build_size_query_soa(gallivm,
                            &sampler->dynamic_state.static_state[params->texture_unit].texture_state,
@@ -633,6 +721,14 @@ lp_bld_llvm_image_soa_emit_size_query(const struct lp_build_image_soa *base,
    }
 
    assert(params->texture_unit < PIPE_MAX_SHADER_IMAGES);
+
+   if (params->texture_unit_offset) {
+      lp_build_size_query_indexed(gallivm,
+                                  &image->dynamic_state.static_state[0].image_state,
+                                  sizeof(*image->dynamic_state.static_state),
+                                  image->nr_images, &image->dynamic_state.base, params);
+      return;
+   }
 
    lp_build_size_query_soa(gallivm,
                            &image->dynamic_state.static_state[params->texture_unit].image_state,

@@ -16,6 +16,7 @@
 
 #include <drivers/directx/softgpu_2d_shared.h>
 
+#define SGD12_SMALL_PLACEMENT_ALIGNMENT (4u * 1024u)
 #define SGD12_PLACEMENT_ALIGNMENT (64u * 1024u)
 #define SGD12_MSAA_PLACEMENT_ALIGNMENT (4u * 1024u * 1024u)
 
@@ -40,8 +41,15 @@ sgd12_resource_target(D3D12DDI_RESOURCE_TYPE type, unsigned depth_or_array)
    }
 }
 
+/* Nothing can view the texels of an opaque 4:2:0 texture, so it is stored as NV12. */
 static bool
-sgd12_resource_template(const D3D12DDIARG_CREATERESOURCE_0109 *args, struct pipe_resource *templ)
+sgd12_nv12_storage(DXGI_FORMAT format)
+{
+   return format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_420_OPAQUE;
+}
+
+static bool
+sgd12_resource_template(struct pipe_screen *screen, const D3D12DDIARG_CREATERESOURCE_0109 *args, struct pipe_resource *templ)
 {
    memset(templ, 0, sizeof(*templ));
    templ->target = sgd12_resource_target(args->ResourceType, args->DepthOrArraySize);
@@ -62,7 +70,10 @@ sgd12_resource_template(const D3D12DDIARG_CREATERESOURCE_0109 *args, struct pipe
 
    /* A YUY2 pixel pair is stored, and viewed, as one R8G8B8A8 texel. */
    const bool yuy2 = args->Format == DXGI_FORMAT_YUY2;
-   templ->format = yuy2 ? PIPE_FORMAT_R8G8B8A8_UNORM : FormatTranslate(args->Format, sgd12_depth_resource(args->Flags));
+   if (sgd12_nv12_storage(args->Format))
+      templ->format = PIPE_FORMAT_R8_UNORM;
+   else
+      templ->format = yuy2 ? PIPE_FORMAT_R8G8B8A8_UNORM : FormatTranslate(args->Format, sgd12_depth_resource(args->Flags));
    if (templ->format == PIPE_FORMAT_NONE || !args->Width || args->Width > UINT32_MAX || !args->MipLevels)
       return false;
    /* TODO: copies of a YUY2 resource address it in pixels rather than in stored texels */
@@ -70,7 +81,8 @@ sgd12_resource_template(const D3D12DDIARG_CREATERESOURCE_0109 *args, struct pipe
    templ->height0 = args->ResourceType == D3D12DDI_RT_TEXTURE1D ? 1 : MAX2(args->Height, 1u);
    templ->depth0 = args->ResourceType == D3D12DDI_RT_TEXTURE3D ? MAX2(args->DepthOrArraySize, (UINT16)1) : 1;
    templ->array_size = args->ResourceType == D3D12DDI_RT_TEXTURE3D ? 1 : MAX2(args->DepthOrArraySize, (UINT16)1);
-   templ->last_level = args->MipLevels - 1;
+   /* FIXME: the single texels of levels past the longest chain share the storage of its last one */
+   templ->last_level = MIN2(args->MipLevels, util_logbase2(screen->caps.max_texture_2d_size) + 1) - 1;
    templ->nr_samples = args->SampleDesc.Count > 1 ? args->SampleDesc.Count : 0;
    templ->nr_storage_samples = templ->nr_samples;
    templ->bind = PIPE_BIND_SAMPLER_VIEW;
@@ -80,6 +92,20 @@ sgd12_resource_template(const D3D12DDIARG_CREATERESOURCE_0109 *args, struct pipe
       templ->bind |= PIPE_BIND_DEPTH_STENCIL;
    if (args->Flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS)
       templ->bind |= PIPE_BIND_SHADER_IMAGE;
+   return true;
+}
+
+static bool
+sgd12_chroma_template(const D3D12DDIARG_CREATERESOURCE_0109 *args, const struct pipe_resource *luma,
+                      struct pipe_resource *templ)
+{
+   if (!sgd12_nv12_storage(args->Format))
+      return false;
+   assert(!((luma->width0 | luma->height0) & 1) && luma->nr_samples <= 1);
+   *templ = *luma;
+   templ->format = PIPE_FORMAT_R8G8_UNORM;
+   templ->width0 = luma->width0 / 2;
+   templ->height0 = luma->height0 / 2;
    return true;
 }
 
@@ -98,6 +124,38 @@ sgd12_texture_layout(struct pipe_screen *screen, const struct pipe_resource *tem
    return required != 0;
 }
 
+/* The chroma plane follows the luma plane in the same memory */
+static bool
+sgd12_resource_layout(struct pipe_screen *screen, const D3D12DDIARG_CREATERESOURCE_0109 *args,
+                      const struct pipe_resource *templ, uint64_t *size, uint64_t *chroma_offset)
+{
+   struct pipe_resource chroma;
+   uint64_t chroma_size = 0;
+
+   *chroma_offset = 0;
+   if (templ->target == PIPE_BUFFER) {
+      *size = templ->width0;
+      return true;
+   }
+   if (!sgd12_texture_layout(screen, templ, size, NULL))
+      return false;
+   if (!sgd12_chroma_template(args, templ, &chroma))
+      return true;
+   if (!sgd12_texture_layout(screen, &chroma, &chroma_size, NULL))
+      return false;
+   *chroma_offset = align64(*size, SGD12_SMALL_PLACEMENT_ALIGNMENT);
+   *size = *chroma_offset + chroma_size;
+   return true;
+}
+
+static UINT32
+sgd12_placement_alignment(const struct pipe_resource *templ, UINT32 requested)
+{
+   if (templ->nr_samples > 1)
+      return requested == SGD12_PLACEMENT_ALIGNMENT ? SGD12_PLACEMENT_ALIGNMENT : SGD12_MSAA_PLACEMENT_ALIGNMENT;
+   return requested == SGD12_SMALL_PLACEMENT_ALIGNMENT ? SGD12_SMALL_PLACEMENT_ALIGNMENT : SGD12_PLACEMENT_ALIGNMENT;
+}
+
 static VOID APIENTRY
 sgd12_check_resource_allocation_info(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATERESOURCE_0109 *args,
                                      D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS optimization, UINT32 alignment,
@@ -105,21 +163,24 @@ sgd12_check_resource_allocation_info(D3D12DDI_HDEVICE handle, const D3D12DDIARG_
 {
    struct sgd12_device *device = sgd12_device_from(handle);
    struct pipe_resource templ;
-   uint64_t size = 0;
+   uint64_t size = 0, chroma_offset = 0;
 
    (void)optimization;
-   (void)alignment;
    (void)nodes;
    memset(info, 0, sizeof(*info));
    info->ResourceDataSize = ~(UINT64)0;
-   if (!sgd12_resource_template(args, &templ))
+   if (args->ResourceType == D3D12DDI_RT_BUFFER && args->Width > UINT32_MAX) {
+      const uint64_t largest = ~(uint64_t)(SGD12_PLACEMENT_ALIGNMENT - 1);
+      info->ResourceDataAlignment = SGD12_PLACEMENT_ALIGNMENT;
+      info->ResourceDataSize = args->Width > largest ? largest : align64(args->Width, SGD12_PLACEMENT_ALIGNMENT);
       return;
-   if (templ.target == PIPE_BUFFER)
-      size = templ.width0;
-   else if (!sgd12_texture_layout(device->screen, &templ, &size, NULL))
+   }
+   if (!sgd12_resource_template(device->screen, args, &templ))
+      return;
+   if (!sgd12_resource_layout(device->screen, args, &templ, &size, &chroma_offset))
       return;
 
-   info->ResourceDataAlignment = templ.nr_samples > 1 ? SGD12_MSAA_PLACEMENT_ALIGNMENT : SGD12_PLACEMENT_ALIGNMENT;
+   info->ResourceDataAlignment = sgd12_placement_alignment(&templ, alignment);
    info->ResourceDataSize = align64(size, info->ResourceDataAlignment);
    /* FIXME: a row-major texture keeps the llvmpipe pitch instead of the D3D12 standard 256-byte pitch */
    info->Layout = args->Layout == D3D12DDI_TL_ROW_MAJOR ? D3D12DDI_TL_ROW_MAJOR : D3D12DDI_TL_UNDEFINED;
@@ -190,14 +251,81 @@ sgd12_lookup_buffer(struct sgd12_device *device, uint64_t va, uint64_t *offset)
 }
 
 static bool
-sgd12_shareable_texture(const D3D12DDIARG_CREATERESOURCE_0109 *args)
+sgd12_hidden_heap(const D3D12DDIARG_CREATEHEAP_0001 *args)
 {
-   return args->ResourceType == D3D12DDI_RT_TEXTURE2D && args->MipLevels == 1 && args->DepthOrArraySize == 1 &&
-          args->SampleDesc.Count <= 1 && !sgd12_depth_resource(args->Flags);
+   return args->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
 }
 
-/* A committed 2D texture lives in a kernel allocation that DWM's software D3D11 driver opens in place:
- * the DDI does not tell which resources the runtime is going to share. */
+static D3D10DDIRESOURCE_TYPE
+sgd12_shared_dimension(D3D12DDI_RESOURCE_TYPE type)
+{
+   switch (type) {
+   case D3D12DDI_RT_BUFFER:
+      return D3D10DDIRESOURCE_BUFFER;
+   case D3D12DDI_RT_TEXTURE1D:
+      return D3D10DDIRESOURCE_TEXTURE1D;
+   case D3D12DDI_RT_TEXTURE3D:
+      return D3D10DDIRESOURCE_TEXTURE3D;
+   default:
+      return D3D10DDIRESOURCE_TEXTURE2D;
+   }
+}
+
+/* Either Direct3D driver describes an allocation another device opens */
+static bool
+sgd12_describe_opened(const SOFTGPU_SWD3D_ALLOCATION_DATA *data, D3D12DDIARG_CREATERESOURCE_0109 *desc)
+{
+   unsigned flags = 0;
+
+   if (data->Magic != SOFTGPU_SWD3D_ALLOCATION_MAGIC || data->Version != SOFTGPU_SWD3D_ALLOCATION_VERSION ||
+       !data->Width || !data->Height || !data->Depth || !data->ArraySize || !data->MipLevels || !data->SampleCount ||
+       data->Depth > UINT16_MAX || data->ArraySize > UINT16_MAX || data->MipLevels > PIPE_MAX_TEXTURE_LEVELS)
+      return false;
+   memset(desc, 0, sizeof(*desc));
+   desc->Width = data->Width;
+   desc->Height = data->Height;
+   desc->DepthOrArraySize = (UINT16)data->ArraySize;
+   desc->MipLevels = (UINT16)data->MipLevels;
+   desc->Format = static_cast<DXGI_FORMAT>(data->Format);
+   desc->SampleDesc.Count = data->SampleCount;
+   switch (data->ResourceDimension) {
+   case D3D10DDIRESOURCE_BUFFER:
+      desc->ResourceType = D3D12DDI_RT_BUFFER;
+      break;
+   case D3D10DDIRESOURCE_TEXTURE1D:
+      desc->ResourceType = D3D12DDI_RT_TEXTURE1D;
+      break;
+   case D3D10DDIRESOURCE_TEXTURE2D:
+   case D3D10DDIRESOURCE_TEXTURECUBE:
+      desc->ResourceType = D3D12DDI_RT_TEXTURE2D;
+      break;
+   case D3D10DDIRESOURCE_TEXTURE3D:
+      desc->ResourceType = D3D12DDI_RT_TEXTURE3D;
+      desc->DepthOrArraySize = (UINT16)data->Depth;
+      break;
+   default:
+      return false;
+   }
+   if (data->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)
+      flags |= D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
+   if (data->BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL)
+      flags |= D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL;
+   if (data->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS)
+      flags |= D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
+   desc->Flags = static_cast<D3D12DDI_RESOURCE_FLAGS_0003>(flags);
+   return true;
+}
+
+static bool
+sgd12_plain_texture(const D3D12DDIARG_CREATERESOURCE_0109 *args, const struct pipe_resource *templ)
+{
+   return !util_format_is_compressed(templ->format) && args->ResourceType == D3D12DDI_RT_TEXTURE2D && args->MipLevels == 1 && args->DepthOrArraySize == 1 &&
+          args->SampleDesc.Count <= 1 && !sgd12_nv12_storage(args->Format);
+}
+
+/* A heap the CPU cannot see lives in a kernel allocation that another device opens in place:
+ * the DDI does not tell which heaps the runtime is going to share. */
+/* TODO: share heaps above SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE, they fall back to private memory */
 static bool
 sgd12_allocate_shared(struct sgd12_device *device, struct sgd12_heap *heap, D3D12DDI_HRTRESOURCE rt,
                       const D3D12DDIARG_CREATERESOURCE_0109 *args, const struct pipe_resource *templ)
@@ -210,31 +338,37 @@ sgd12_allocate_shared(struct sgd12_device *device, struct sgd12_heap *heap, D3D1
 
    if (!device->kt.pfnAllocateCb || !device->kt.pfnLockCb || !rt.handle)
       return false;
-   if (!sgd12_texture_layout(device->screen, templ, &size, &stride) || !stride || stride > UINT32_MAX ||
-       heap->size > SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE)
+   if (!heap->size || heap->size > SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE)
       return false;
-   assert(size <= heap->size);
+   if (templ->target == PIPE_BUFFER)
+      size = stride = templ->width0;
+   else if (!sgd12_texture_layout(device->screen, templ, &size, &stride))
+      return false;
+   if (!stride || stride > UINT32_MAX || size > heap->size)
+      return false;
 
-   data.Width = templ->width0;
+   data.Width = (ULONG)args->Width;
    data.Height = templ->height0;
    data.BitsPerPixel = util_format_get_blocksizebits(templ->format);
    data.Magic = SOFTGPU_SWD3D_ALLOCATION_MAGIC;
    data.Version = SOFTGPU_SWD3D_ALLOCATION_VERSION;
    data.ByteSize = (ULONG)heap->size;
    data.Stride = (ULONG)stride;
-   data.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+   data.ResourceDimension = sgd12_shared_dimension(args->ResourceType);
    data.Usage = D3D10_DDI_USAGE_DEFAULT;
    data.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
    if (args->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET)
       data.BindFlags |= D3D10_DDI_BIND_RENDER_TARGET;
+   if (sgd12_depth_resource(args->Flags))
+      data.BindFlags |= D3D10_DDI_BIND_DEPTH_STENCIL;
    if (args->Flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS)
       data.BindFlags |= D3D11_DDI_BIND_UNORDERED_ACCESS;
    data.MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED;
    data.Format = args->Format;
-   data.SampleCount = 1;
-   data.MipLevels = 1;
-   data.ArraySize = 1;
-   data.Depth = 1;
+   data.SampleCount = MAX2(templ->nr_samples, 1);
+   data.MipLevels = templ->last_level + 1;
+   data.ArraySize = templ->array_size;
+   data.Depth = templ->depth0;
 
    info.pPrivateDriverData = &data;
    info.PrivateDriverDataSize = sizeof(data);
@@ -255,6 +389,7 @@ sgd12_allocate_shared(struct sgd12_device *device, struct sgd12_heap *heap, D3D1
    }
    heap->memory = static_cast<uint8_t *>(lock.pData);
    heap->allocation = info.hAllocation;
+   assert(!((uintptr_t)heap->memory & (SGD12_PLACEMENT_ALIGNMENT - 1)));
    heap->rt_resource = rt.handle;
    return true;
 }
@@ -310,21 +445,28 @@ static HRESULT
 sgd12_bind_resource(struct sgd12_device *device, struct sgd12_resource *resource,
                     const D3D12DDIARG_CREATERESOURCE_0109 *args)
 {
-   struct pipe_resource templ;
+   struct pipe_resource templ, chroma;
+   uint64_t chroma_offset = 0;
 
-   if (!sgd12_resource_template(args, &templ))
+   if (args->ResourceType == D3D12DDI_RT_BUFFER && args->Width > UINT32_MAX)
+      return E_OUTOFMEMORY;
+   if (!sgd12_resource_template(device->screen, args, &templ) ||
+       !sgd12_resource_layout(device->screen, args, &templ, &resource->size, &chroma_offset))
       return E_INVALIDARG;
    resource->cpu = resource->heap->memory + resource->offset;
-   if (templ.target == PIPE_BUFFER) {
-      resource->size = templ.width0;
-   } else if (!sgd12_texture_layout(device->screen, &templ, &resource->size, NULL)) {
-      return E_INVALIDARG;
-   }
    if (resource->offset + resource->size > resource->heap->size)
       return E_INVALIDARG;
    resource->pipe = device->screen->resource_from_user_memory(device->screen, &templ, resource->cpu);
    if (!resource->pipe)
       return E_OUTOFMEMORY;
+   if (sgd12_chroma_template(args, &templ, &chroma)) {
+      assert(chroma_offset && chroma_offset < resource->size);
+      resource->chroma = device->screen->resource_from_user_memory(device->screen, &chroma, resource->cpu + chroma_offset);
+      if (!resource->chroma) {
+         pipe_resource_reference(&resource->pipe, NULL);
+         return E_OUTOFMEMORY;
+      }
+   }
    if (resource->type == D3D12DDI_RT_BUFFER)
       sgd12_register_buffer(device, resource);
    return S_OK;
@@ -371,7 +513,7 @@ sgd12_create_heap_and_resource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE
       heap = new (heap_handle.pDrvPrivate) sgd12_heap();
       heap->size = heap_args->ByteSize;
       struct pipe_resource templ;
-      if (sgd12_shareable_texture(args) && sgd12_resource_template(args, &templ))
+      if (sgd12_hidden_heap(heap_args) && sgd12_resource_template(device->screen, args, &templ))
          sgd12_allocate_shared(device, heap, rt, args, &templ);
       if (!heap->memory && !sgd12_allocate_private(heap))
          return E_OUTOFMEMORY;
@@ -413,6 +555,7 @@ sgd12_destroy_heap_and_resource(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap_han
       if (resource->device) {
          sgd12_unregister_buffer(device, resource);
          sgd12_destroy_views(device, resource);
+         pipe_resource_reference(&resource->chroma, NULL);
          pipe_resource_reference(&resource->pipe, NULL);
          resource->~sgd12_resource();
       }
@@ -447,7 +590,7 @@ sgd12_open_heap_and_resource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_OPENHEAP
    const SOFTGPU_SWD3D_ALLOCATION_DATA *data;
    D3D12DDIARG_CREATERESOURCE_0109 desc = {};
    struct pipe_resource templ;
-   uint64_t size = 0, stride = 0;
+   uint64_t size = 0, stride = 0, chroma_offset = 0;
    D3DDDICB_LOCK lock = {};
 
    (void)session;
@@ -456,24 +599,12 @@ sgd12_open_heap_and_resource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_OPENHEAP
        !args->pOpenAllocationInfo[0].pPrivateDriverData)
       return E_INVALIDARG;
    data = static_cast<const SOFTGPU_SWD3D_ALLOCATION_DATA *>(args->pOpenAllocationInfo[0].pPrivateDriverData);
-   if (data->Magic != SOFTGPU_SWD3D_ALLOCATION_MAGIC || data->Version != SOFTGPU_SWD3D_ALLOCATION_VERSION ||
-       data->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D || data->MipLevels != 1 || data->ArraySize != 1 ||
-       data->SampleCount > 1)
-      return E_INVALIDARG;
-
-   desc.ResourceType = D3D12DDI_RT_TEXTURE2D;
-   desc.Width = data->Width;
-   desc.Height = data->Height;
-   desc.DepthOrArraySize = 1;
-   desc.MipLevels = 1;
-   desc.Format = static_cast<DXGI_FORMAT>(data->Format);
-   desc.SampleDesc.Count = 1;
-   if (data->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)
-      desc.Flags = static_cast<D3D12DDI_RESOURCE_FLAGS_0003>(desc.Flags | D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET);
-   if (!sgd12_resource_template(&desc, &templ) || !sgd12_texture_layout(device->screen, &templ, &size, &stride))
+   if (!sgd12_describe_opened(data, &desc) || !sgd12_resource_template(device->screen, &desc, &templ) ||
+       !sgd12_resource_layout(device->screen, &desc, &templ, &size, &chroma_offset) || size > data->ByteSize)
       return E_INVALIDARG;
    /* FIXME: a shared surface whose pitch differs from the llvmpipe layout cannot be opened in place */
-   if (stride != data->Stride || size > data->ByteSize)
+   if (sgd12_plain_texture(&desc, &templ) &&
+       (!sgd12_texture_layout(device->screen, &templ, &size, &stride) || stride != data->Stride))
       return E_INVALIDARG;
 
    lock.hAllocation = args->pOpenAllocationInfo[0].hAllocation;
@@ -485,10 +616,13 @@ sgd12_open_heap_and_resource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_OPENHEAP
    heap->memory = static_cast<uint8_t *>(lock.pData);
    heap->size = data->ByteSize;
    heap->allocation = lock.hAllocation;
+   assert(!((uintptr_t)heap->memory & (SGD12_PLACEMENT_ALIGNMENT - 1)));
    (void)rt;
    struct sgd12_resource *resource = new (resource_handle.pDrvPrivate) sgd12_resource();
    sgd12_init_resource(device, resource, &desc);
    resource->heap = heap;
+   if (desc.ResourceType == D3D12DDI_RT_BUFFER)
+      heap->buffer = resource;
    HRESULT hr = sgd12_bind_resource(device, resource, &desc);
    if (FAILED(hr)) {
       D3DDDICB_UNLOCK unlock = {};
@@ -539,14 +673,17 @@ sgd12_check_subresource_info(D3D12DDI_HDEVICE handle, D3D12DDI_HRESOURCE resourc
    if (!resource->pipe || resource->type == D3D12DDI_RT_BUFFER || !resource->mip_levels)
       return;
    unsigned level = subresource % resource->mip_levels;
-   unsigned layer = subresource / resource->mip_levels;
-   if (device->screen->resource_get_param(device->screen, NULL, resource->pipe, 0, layer, level,
+   const unsigned layers = resource->type == D3D12DDI_RT_TEXTURE3D ? 1u : resource->depth_or_array;
+   unsigned layer = subresource / resource->mip_levels % layers;
+   struct pipe_resource *texture = sgd12_plane_texture(resource, subresource / resource->mip_levels / layers);
+   level = MIN2(level, texture->last_level);
+   if (device->screen->resource_get_param(device->screen, NULL, texture, 0, layer, level,
                                           PIPE_RESOURCE_PARAM_OFFSET, 0, &value))
       info->Offset = value;
-   if (device->screen->resource_get_param(device->screen, NULL, resource->pipe, 0, layer, level,
+   if (device->screen->resource_get_param(device->screen, NULL, texture, 0, layer, level,
                                           PIPE_RESOURCE_PARAM_STRIDE, 0, &value))
       info->RowStride = value;
-   if (device->screen->resource_get_param(device->screen, NULL, resource->pipe, 0, layer, level,
+   if (device->screen->resource_get_param(device->screen, NULL, texture, 0, layer, level,
                                           PIPE_RESOURCE_PARAM_LAYER_STRIDE, 0, &value))
       info->DepthStride = value;
 }
@@ -787,12 +924,19 @@ sgd12_create_srv(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_RESOUR
    if (!(view = sgd12_find_view(resource, SGD12_VIEW_SRV, args, sizeof(*args))) &&
        (view = sgd12_new_view(resource, SGD12_VIEW_SRV, args, sizeof(*args)))) {
       struct pipe_sampler_view templ;
-      enum pipe_format format = sgd12_view_format(args->Format, false);
-      u_sampler_view_default_template(&templ, resource->pipe, format);
-      templ.swizzle_r = sgd12_swizzle(args->Shader4ComponentMapping, 0);
-      templ.swizzle_g = sgd12_swizzle(args->Shader4ComponentMapping, 1);
-      templ.swizzle_b = sgd12_swizzle(args->Shader4ComponentMapping, 2);
-      templ.swizzle_a = sgd12_swizzle(args->Shader4ComponentMapping, 3);
+      struct pipe_resource *texture = sgd12_plane_texture(resource, args->ResourceDimension == D3D12DDI_RD_TEXTURE2D
+                                                                    ? args->Tex2D.PlaneSlice : 0);
+      enum pipe_format format = DepthStencilSamplerViewFormat(device->screen, texture, args->Format,
+                                                              sgd12_view_format(args->Format, false));
+      u_sampler_view_default_template(&templ, texture, format);
+      templ.swizzle_r = DepthStencilSamplerViewSwizzle(texture, args->Format,
+                                                       sgd12_swizzle(args->Shader4ComponentMapping, 0));
+      templ.swizzle_g = DepthStencilSamplerViewSwizzle(texture, args->Format,
+                                                       sgd12_swizzle(args->Shader4ComponentMapping, 1));
+      templ.swizzle_b = DepthStencilSamplerViewSwizzle(texture, args->Format,
+                                                       sgd12_swizzle(args->Shader4ComponentMapping, 2));
+      templ.swizzle_a = DepthStencilSamplerViewSwizzle(texture, args->Format,
+                                                       sgd12_swizzle(args->Shader4ComponentMapping, 3));
       switch (args->ResourceDimension) {
       case D3D12DDI_RD_BUFFER: {
          unsigned element = args->Buffer.StructureByteStride ? args->Buffer.StructureByteStride
@@ -804,34 +948,36 @@ sgd12_create_srv(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_RESOUR
          break;
       }
       case D3D12DDI_RD_TEXTURE1D:
-         templ.u.tex.first_level = args->Tex1D.MostDetailedMip;
-         templ.u.tex.last_level = args->Tex1D.MostDetailedMip + args->Tex1D.MipLevels - 1;
+         templ.u.tex.first_level = sgd12_level(texture, args->Tex1D.MostDetailedMip);
+         templ.u.tex.last_level = sgd12_level(texture, args->Tex1D.MostDetailedMip + args->Tex1D.MipLevels - 1);
+         templ.u.tex.min_lod_clamp = args->Tex1D.ResourceMinLODClamp;
          templ.u.tex.first_layer = args->Tex1D.FirstArraySlice;
          templ.u.tex.last_layer = args->Tex1D.FirstArraySlice + MAX2(args->Tex1D.ArraySize, 1u) - 1;
          break;
       case D3D12DDI_RD_TEXTURE2D:
-         templ.u.tex.first_level = args->Tex2D.MostDetailedMip;
-         templ.u.tex.last_level = args->Tex2D.MostDetailedMip + args->Tex2D.MipLevels - 1;
+         templ.u.tex.first_level = sgd12_level(texture, args->Tex2D.MostDetailedMip);
+         templ.u.tex.last_level = sgd12_level(texture, args->Tex2D.MostDetailedMip + args->Tex2D.MipLevels - 1);
+         templ.u.tex.min_lod_clamp = args->Tex2D.ResourceMinLODClamp;
          templ.u.tex.first_layer = args->Tex2D.FirstArraySlice;
          templ.u.tex.last_layer = args->Tex2D.FirstArraySlice + MAX2(args->Tex2D.ArraySize, 1u) - 1;
          break;
       case D3D12DDI_RD_TEXTURE3D:
-         templ.u.tex.first_level = args->Tex3D.MostDetailedMip;
-         templ.u.tex.last_level = args->Tex3D.MostDetailedMip + args->Tex3D.MipLevels - 1;
+         templ.u.tex.first_level = sgd12_level(texture, args->Tex3D.MostDetailedMip);
+         templ.u.tex.last_level = sgd12_level(texture, args->Tex3D.MostDetailedMip + args->Tex3D.MipLevels - 1);
+         templ.u.tex.min_lod_clamp = args->Tex3D.ResourceMinLODClamp;
          break;
       case D3D12DDI_RD_TEXTURECUBE:
          templ.target = args->TexCube.NumCubes > 1 ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
-         templ.u.tex.first_level = args->TexCube.MostDetailedMip;
-         templ.u.tex.last_level = args->TexCube.MostDetailedMip + args->TexCube.MipLevels - 1;
+         templ.u.tex.first_level = sgd12_level(texture, args->TexCube.MostDetailedMip);
+         templ.u.tex.last_level = sgd12_level(texture, args->TexCube.MostDetailedMip + args->TexCube.MipLevels - 1);
+         templ.u.tex.min_lod_clamp = args->TexCube.ResourceMinLODClamp;
          templ.u.tex.first_layer = args->TexCube.First2DArrayFace;
          templ.u.tex.last_layer = args->TexCube.First2DArrayFace + 6 * MAX2(args->TexCube.NumCubes, 1u) - 1;
          break;
       default:
          break;
       }
-      if (templ.target != PIPE_BUFFER && templ.u.tex.last_level >= resource->mip_levels)
-         templ.u.tex.last_level = resource->mip_levels - 1;
-      if (!(view->sampler_view = sgd12_create_sampler_view(device, resource->pipe, &templ))) {
+      if (!(view->sampler_view = sgd12_create_sampler_view(device, texture, &templ))) {
          FREE(view);
          view = NULL;
       } else {
@@ -877,17 +1023,18 @@ sgd12_create_uav(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_UNORDERED_ACC
          break;
       }
       case D3D12DDI_RD_TEXTURE1D:
-         image->u.tex.level = args->Tex1D.MipSlice;
+         image->u.tex.level = sgd12_level(image->resource, args->Tex1D.MipSlice);
          image->u.tex.first_layer = args->Tex1D.FirstArraySlice;
          image->u.tex.last_layer = args->Tex1D.FirstArraySlice + MAX2(args->Tex1D.ArraySize, 1u) - 1;
          break;
       case D3D12DDI_RD_TEXTURE2D:
-         image->u.tex.level = args->Tex2D.MipSlice;
+         image->resource = sgd12_plane_texture(resource, args->Tex2D.PlaneSlice);
+         image->u.tex.level = sgd12_level(image->resource, args->Tex2D.MipSlice);
          image->u.tex.first_layer = args->Tex2D.FirstArraySlice;
          image->u.tex.last_layer = args->Tex2D.FirstArraySlice + MAX2(args->Tex2D.ArraySize, 1u) - 1;
          break;
       case D3D12DDI_RD_TEXTURE3D:
-         image->u.tex.level = args->Tex3D.MipSlice;
+         image->u.tex.level = sgd12_level(image->resource, args->Tex3D.MipSlice);
          image->u.tex.first_layer = args->Tex3D.FirstW;
          image->u.tex.last_layer = args->Tex3D.FirstW + MAX2(args->Tex3D.WSize, 1u) - 1;
          break;
@@ -906,7 +1053,7 @@ sgd12_surface(struct sgd12_view *view, struct sgd12_resource *resource, enum pip
 {
    view->surface.texture = resource->pipe;
    view->surface.format = format;
-   view->surface.level = level;
+   view->surface.level = sgd12_level(resource->pipe, level);
    view->surface.first_layer = first_layer;
    view->surface.last_layer = first_layer + MAX2(layers, 1u) - 1;
 }
@@ -941,6 +1088,8 @@ sgd12_create_rtv(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_RENDER_TARGET
       default:
          /* TODO: render target views of buffers */
          sgd12_surface(view, resource, format, args->Tex2D.MipSlice, args->Tex2D.FirstArraySlice, args->Tex2D.ArraySize);
+         if (args->ResourceDimension == D3D12DDI_RD_TEXTURE2D)
+            view->surface.texture = sgd12_plane_texture(resource, args->Tex2D.PlaneSlice);
          break;
       }
       sgd12_publish_view(resource, view);

@@ -628,6 +628,16 @@ struct pipe_context {
                               unsigned count,
                               const struct pipe_vertex_buffer *);
 
+   /**
+    * Ends vertex buffers and the index buffer before their resources do.
+    * The ends count in bytes from the start of the resources. The vertex
+    * ends last until the next set_vertex_buffers. Optional.
+    */
+   void (*set_buffer_ends)(struct pipe_context *,
+                           unsigned count,
+                           const unsigned *vertex_ends,
+                           unsigned index_end);
+
    /*@}*/
 
    /**

@@ -630,12 +630,8 @@ util_format_fits_8unorm(const struct util_format_description *format_desc)
        */
       return true;
    case UTIL_FORMAT_LAYOUT_RGTC:
-      if (format_desc->format == PIPE_FORMAT_RGTC1_SNORM ||
-          format_desc->format == PIPE_FORMAT_RGTC2_SNORM ||
-          format_desc->format == PIPE_FORMAT_LATC1_SNORM ||
-          format_desc->format == PIPE_FORMAT_LATC2_SNORM)
-         return false;
-      return true;
+      /* The values between the two 8-bit ends of a block need 16 bits. */
+      return false;
    case UTIL_FORMAT_LAYOUT_BPTC:
       if (format_desc->format == PIPE_FORMAT_BPTC_RGBA_UNORM)
          return true;

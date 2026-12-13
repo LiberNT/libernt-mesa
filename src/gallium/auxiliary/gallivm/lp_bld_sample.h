@@ -109,6 +109,7 @@ struct lp_sampler_params
    unsigned texture_index;
    unsigned sampler_index;
    LLVMValueRef texture_index_offset;
+   LLVMValueRef sampler_index_offset;
    unsigned sample_key;
    LLVMTypeRef resources_type;
    LLVMValueRef resources_ptr;
@@ -552,7 +553,6 @@ struct lp_build_sample_context
 struct lp_build_sample_array_switch {
    struct gallivm_state *gallivm;
    struct lp_sampler_params params;
-   unsigned base, range;
    LLVMValueRef switch_ref;
    LLVMBasicBlockRef merge_ref;
    LLVMValueRef phi;
@@ -667,6 +667,13 @@ lp_sampler_static_texture_state(struct lp_static_texture_state *state,
 void
 lp_sampler_static_texture_state_image(struct lp_static_texture_state *state,
                                       const struct pipe_image_view *view);
+
+LLVMValueRef
+lp_build_coord_offset_wrap(struct lp_build_sample_context *bld,
+                           LLVMValueRef icoord,
+                           LLVMValueRef offset,
+                           LLVMValueRef period_f);
+
 
 void
 lp_build_lod_selector(struct lp_build_sample_context *bld,
@@ -879,11 +886,13 @@ lp_build_sample_array_init_soa(struct lp_build_sample_array_switch *switch_info,
                            struct gallivm_state *gallivm,
                            const struct lp_sampler_params *params,
                            LLVMValueRef idx,
-                           unsigned base, unsigned range);
+                           unsigned num_cases);
 
 void
 lp_build_sample_array_case_soa(struct lp_build_sample_array_switch *switch_info,
-                           int idx,
+                           unsigned idx,
+                           unsigned texture_index,
+                           unsigned sampler_index,
                            const struct lp_static_texture_state *static_texture_state,
                            const struct lp_static_sampler_state *static_sampler_state,
                            struct lp_sampler_dynamic_state *dynamic_texture_state);

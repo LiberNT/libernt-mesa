@@ -73,7 +73,7 @@ struct nir_shader;
 #define PIPE_MAX_SHADER_IMAGES    64
 #define PIPE_MAX_TEXTURE_LEVELS   16
 #define PIPE_MAX_SO_BUFFERS        4
-#define PIPE_MAX_SO_OUTPUTS       128
+#define PIPE_MAX_SO_OUTPUTS       128 /* per vertex stream */
 #define PIPE_MAX_VIEWPORTS        16
 #define PIPE_MAX_CLIP_OR_CULL_DISTANCE_COUNT 8
 #define PIPE_MAX_CLIP_OR_CULL_DISTANCE_ELEMENT_COUNT 2
@@ -193,6 +193,19 @@ struct pipe_rasterizer_state
    unsigned offset_units_unscaled:1;
 
    /**
+    * When true, one offset unit is exactly the resolution of the depth buffer
+    * for every fill mode, and a biased depth is not limited to 0..1 (D3D).
+    */
+   unsigned offset_units_exact:1;
+
+   /**
+    * With multisample, a line covers all samples of each pixel it covers, and
+    * its depth is the one at the pixel's centre (D3D).  line_smooth then works
+    * as it does without multisample.
+    */
+   unsigned line_whole_pixels:1;
+
+   /**
     * Depth values output from fragment shader may be outside 0..1.
     * These have to be clamped for use with UNORM buffers.
     * Vulkan can allow this with an extension,
@@ -288,7 +301,7 @@ struct pipe_stream_output_info
     * Array of stream outputs, in the order they are to be written in.
     * Selected components are tightly packed into the output buffer.
     */
-   struct pipe_stream_output output[PIPE_MAX_SO_OUTPUTS];
+   struct pipe_stream_output output[PIPE_MAX_SO_OUTPUTS * PIPE_MAX_VERTEX_STREAMS];
 };
 
 /**
@@ -437,6 +450,7 @@ struct pipe_framebuffer_state
    uint32_t width, height;
    uint16_t layers;  /**< Number of layers  in a no-attachment framebuffer */
    uint8_t samples; /**< Number of samples in a no-attachment framebuffer */
+   uint8_t forced_samples; /**< Rasterize at this count whatever the attachments hold, 0 for their own */
 
    /** multiple color buffers for multiple render targets */
    uint8_t nr_cbufs;
@@ -701,7 +715,7 @@ struct pipe_stream_output_target
 struct pipe_vertex_element
 {
    /** Offset of this attribute, in bytes, from the start of the vertex */
-   uint16_t src_offset;
+   uint32_t src_offset;
 
    /** Which vertex_buffer (as given to pipe->set_vertex_buffer()) does
     * this attribute live in?
@@ -717,10 +731,9 @@ struct pipe_vertex_element
     */
    bool dual_slot:1;
 
-   /**
-    * This has only 8 bits because all vertex formats should be <= 255.
-    */
-   uint8_t src_format; /* low 8 bits of enum pipe_format. */
+   uint8_t unused; /* keeps the structure free of padding, it is hashed as bytes */
+
+   uint16_t src_format; /* enum pipe_format */
 
    /**< stride to same attrib in next vertex, in bytes */
    uint32_t src_stride; /* technically only uint16_t, expanded for struct padding */

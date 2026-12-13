@@ -41,6 +41,7 @@
 #include "util/u_cpu_detect.h"
 
 #include "lp_bld_arit.h"
+#include "lp_bld_bitarit.h"
 #include "lp_bld_type.h"
 #include "lp_bld_const.h"
 #include "lp_bld_conv.h"
@@ -2642,4 +2643,115 @@ lp_build_fetch_rgtc_rgba_aos(struct gallivm_state *gallivm,
       }
    }
    return rgba;
+}
+
+/**
+ * Decodes one ramp of an rgtc block: two 8-bit ends and sixteen 3-bit codes.
+ */
+static LLVMValueRef
+rgtc_channel_to_float(struct gallivm_state *gallivm,
+                      struct lp_type type,
+                      bool is_signed,
+                      LLVMValueRef lo,
+                      LLVMValueRef hi,
+                      LLVMValueRef i,
+                      LLVMValueRef j)
+{
+   LLVMBuilderRef builder = gallivm->builder;
+   const struct lp_type int_type = lp_int_type(type);
+   const struct lp_type wide_type = lp_type_uint_vec(64, 64 * type.length);
+   struct lp_build_context bld, int_bld;
+   LLVMValueRef ends[2], bits, shift, code, longer, weight, value, limit;
+
+   lp_build_context_init(&bld, gallivm, type);
+   lp_build_context_init(&int_bld, gallivm, int_type);
+
+   for (unsigned end = 0; end < 2; end++) {
+      if (is_signed) {
+         ends[end] = LLVMBuildShl(builder, lo, lp_build_const_int_vec(gallivm, int_type, 24 - end * 8), "");
+         ends[end] = LLVMBuildAShr(builder, ends[end], lp_build_const_int_vec(gallivm, int_type, 24), "");
+      } else {
+         ends[end] = LLVMBuildLShr(builder, lo, lp_build_const_int_vec(gallivm, int_type, end * 8), "");
+         ends[end] = LLVMBuildAnd(builder, ends[end], lp_build_const_int_vec(gallivm, int_type, 0xff), "");
+      }
+   }
+   longer = lp_build_cmp(&int_bld, PIPE_FUNC_GREATER, ends[0], ends[1]);
+   for (unsigned end = 0; end < 2; end++) {
+      if (is_signed)
+         ends[end] = lp_build_max(&int_bld, ends[end], lp_build_const_int_vec(gallivm, int_type, -127));
+      ends[end] = lp_build_int_to_float(&bld, ends[end]);
+   }
+
+   /* The codes follow the ends, three bits for each texel. */
+   shift = lp_build_add(&int_bld, lp_build_shl_imm(&int_bld, j, 2), i);
+   shift = lp_build_mul(&int_bld, shift, lp_build_const_int_vec(gallivm, int_type, 3));
+   shift = lp_build_add(&int_bld, shift, lp_build_const_int_vec(gallivm, int_type, 16));
+   shift = LLVMBuildZExt(builder, shift, lp_build_vec_type(gallivm, wide_type), "");
+   bits = LLVMBuildZExt(builder, hi, lp_build_vec_type(gallivm, wide_type), "");
+   bits = LLVMBuildShl(builder, bits, lp_build_const_int_vec(gallivm, wide_type, 32), "");
+   bits = LLVMBuildOr(builder, bits, LLVMBuildZExt(builder, lo, lp_build_vec_type(gallivm, wide_type), ""), "");
+   code = LLVMBuildLShr(builder, bits, shift, "");
+   code = LLVMBuildTrunc(builder, code, int_bld.vec_type, "");
+   code = LLVMBuildAnd(builder, code, lp_build_const_int_vec(gallivm, int_type, 7), "");
+
+   /* Codes 0 and 1 are the ends, the others step from the first to the second. */
+   weight = lp_build_int_to_float(&bld, lp_build_sub(&int_bld, code, int_bld.one));
+   weight = lp_build_mul(&bld, weight, lp_build_select(&bld, longer, lp_build_const_vec(gallivm, type, 1.0 / 7),
+                                                       lp_build_const_vec(gallivm, type, 1.0 / 5)));
+   weight = lp_build_select(&bld, lp_build_cmp(&int_bld, PIPE_FUNC_EQUAL, code, int_bld.zero), bld.zero, weight);
+   weight = lp_build_select(&bld, lp_build_cmp(&int_bld, PIPE_FUNC_EQUAL, code, int_bld.one), bld.one, weight);
+   value = lp_build_mad(&bld, lp_build_sub(&bld, ends[1], ends[0]), weight, ends[0]);
+   value = lp_build_mul(&bld, value, lp_build_const_vec(gallivm, type, is_signed ? 1.0 / 127 : 1.0 / 255));
+
+   /* A short ramp ends with the lowest and the highest value of the format. */
+   limit = lp_build_select(&bld, lp_build_cmp(&int_bld, PIPE_FUNC_EQUAL, code, lp_build_const_int_vec(gallivm, int_type, 7)),
+                           bld.one, is_signed ? lp_build_const_vec(gallivm, type, -1.0) : bld.zero);
+   longer = LLVMBuildOr(builder, longer,
+                        lp_build_cmp(&int_bld, PIPE_FUNC_LESS, code, lp_build_const_int_vec(gallivm, int_type, 6)), "");
+   return lp_build_select(&bld, longer, value, limit);
+}
+
+/**
+ * Fetches rgtc texels as 32-bit floats, one vector for each channel.
+ */
+void
+lp_build_fetch_rgtc_rgba_soa(struct gallivm_state *gallivm,
+                             const struct util_format_description *format_desc,
+                             struct lp_type type,
+                             LLVMValueRef base_ptr,
+                             LLVMValueRef offset,
+                             LLVMValueRef i,
+                             LLVMValueRef j,
+                             LLVMValueRef rgba_out[4])
+{
+   const unsigned step = MIN2(type.length, 4);
+   const bool is_signed = util_format_is_snorm(format_desc->format);
+   struct lp_type word_type = lp_uint_type(type);
+   LLVMValueRef parts[4][LP_MAX_VECTOR_LENGTH / 4], words[4], rgba[4];
+   struct lp_build_context bld;
+
+   assert(format_desc->layout == UTIL_FORMAT_LAYOUT_RGTC);
+   assert(type.floating && type.width == 32);
+   assert(type.length == 1 || type.length % 4 == 0);
+
+   word_type.length = step;
+   for (unsigned part = 0; part < type.length / step; part++) {
+      LLVMValueRef part_offset = step == type.length ? offset : lp_build_extract_range(gallivm, offset, part * step, step);
+
+      lp_build_gather_rgtc(gallivm, step, format_desc, &words[0], &words[1], &words[2], &words[3], base_ptr, part_offset);
+      for (unsigned word = 0; word < 4; word++)
+         parts[word][part] = words[word];
+   }
+   for (unsigned word = 0; word < format_desc->block.bits / 32; word++)
+      words[word] = step == type.length ? parts[word][0] :
+                    lp_build_concat(gallivm, parts[word], word_type, type.length / step);
+
+   lp_build_context_init(&bld, gallivm, type);
+   rgba[0] = rgtc_channel_to_float(gallivm, type, is_signed, words[0], words[1], i, j);
+   rgba[1] = format_desc->block.bits == 128 ?
+             rgtc_channel_to_float(gallivm, type, is_signed, words[2], words[3], i, j) : bld.zero;
+   rgba[2] = bld.zero;
+   rgba[3] = bld.one;
+   for (unsigned chan = 0; chan < 4; chan++)
+      rgba_out[chan] = lp_build_swizzle_soa_channel(&bld, rgba, format_desc->swizzle[chan]);
 }

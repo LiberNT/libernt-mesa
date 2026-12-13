@@ -93,14 +93,11 @@ lp_build_sample_wrap_nearest_int(struct lp_build_sample_context *bld,
       else {
          struct lp_build_context *coord_bld = &bld->coord_bld;
          LLVMValueRef length_f = lp_build_int_to_float(coord_bld, length);
-         if (offset) {
-            offset = lp_build_int_to_float(coord_bld, offset);
-            offset = lp_build_div(coord_bld, offset, length_f);
-            coord_f = lp_build_add(coord_bld, coord_f, offset);
-         }
          coord = lp_build_fract_safe(coord_bld, coord_f);
          coord = lp_build_mul(coord_bld, coord, length_f);
          coord = lp_build_itrunc(coord_bld, coord);
+         if (offset)
+            coord = lp_build_coord_offset_wrap(bld, coord, offset, length_f);
       }
       break;
 
@@ -245,14 +242,11 @@ lp_build_sample_wrap_linear_int(struct lp_build_sample_context *bld,
          else {
             LLVMValueRef mask;
             LLVMValueRef length_f = lp_build_int_to_float(&bld->coord_bld, length);
-            if (offset) {
-               offset = lp_build_int_to_float(&bld->coord_bld, offset);
-               offset = lp_build_div(&bld->coord_bld, offset, length_f);
-               coord_f = lp_build_add(&bld->coord_bld, coord_f, offset);
-            }
             lp_build_coord_repeat_npot_linear_int(bld, coord_f,
                                                   length, length_f,
                                                   &coord0, weight_i);
+            if (offset)
+               coord0 = lp_build_coord_offset_wrap(bld, coord0, offset, length_f);
             mask = lp_build_compare(bld->gallivm, int_coord_bld->type,
                                     PIPE_FUNC_NOTEQUAL, coord0, length_minus_one);
             coord1 = LLVMBuildAnd(builder,
@@ -299,14 +293,11 @@ lp_build_sample_wrap_linear_int(struct lp_build_sample_context *bld,
       }
       else {
          LLVMValueRef length_f = lp_build_int_to_float(&bld->coord_bld, length);
-         if (offset) {
-            offset = lp_build_int_to_float(&bld->coord_bld, offset);
-            offset = lp_build_div(&bld->coord_bld, offset, length_f);
-            coord_f = lp_build_add(&bld->coord_bld, coord_f, offset);
-         }
          lp_build_coord_repeat_npot_linear_int(bld, coord_f,
                                                length, length_f,
                                                &coord0, weight_i);
+         if (offset)
+            coord0 = lp_build_coord_offset_wrap(bld, coord0, offset, length_f);
       }
 
       mask = lp_build_compare(bld->gallivm, int_coord_bld->type,

@@ -35,6 +35,7 @@
 #include "State.h"
 #include "Shader.h"
 #include "ShaderNIR.h"
+#include "OutputMerger.h"
 #include "Query.h"
 
 #include "Debug.h"
@@ -84,8 +85,6 @@ update_velems(Device *pDevice)
                   const unsigned reg = el->input_registers[i];
                   if (reg < PIPE_MAX_ATTRIBS && vs->vs_input_driver_loc[reg] == dloc) {
                      dst->velems[dloc] = el->state.velems[i];
-                     if (el->constant_mask & (1u << i))
-                        const_mask |= (1u << dloc);
                      matched = true;
                      break;
                   }
@@ -120,7 +119,6 @@ update_velems(Device *pDevice)
    if (pDevice->element_layout) {
       for (unsigned i = 0; i < state->count; i++)
          state->velems[i].src_stride =
-            (pDevice->element_layout->constant_mask & (1u << i)) ? 0 :
             pDevice->vertex_strides[state->velems[i].vertex_buffer_index];
    }
    cso_set_vertex_elements(pDevice->cso, state);
@@ -135,7 +133,7 @@ update_velems(Device *pDevice)
  * state are incorrect and we need to remap them back to the correct
  * state.
  */
-static void
+void
 ScanShaderOutputs(Shader *pShader)
 {
    if (!pShader->position_checked && pShader->state.tokens) {
@@ -143,6 +141,7 @@ ScanShaderOutputs(Shader *pShader)
 
       tgsi_scan_shader(pShader->state.tokens, &info);
       pShader->writes_position = false;
+      pShader->writes_sample_mask = info.writes_samplemask;
       for (unsigned i = 0; i < info.num_outputs; ++i) {
          if (info.output_semantic_name[i] == TGSI_SEMANTIC_POSITION)
             pShader->writes_position = true;
@@ -164,6 +163,7 @@ ResolveRasterizerVariant(Device *pDevice)
    unsigned clips = 0;
    void *handle;
    void *(*variants)[2][PIPE_MAX_CLIP_PLANES + 1];
+   const unsigned stream = last ? last->rasterized_stream : 0;
    struct pipe_rasterizer_state state;
 
    if (last && (last->state.tokens || last->is_nir)) {
@@ -171,28 +171,37 @@ ResolveRasterizerVariant(Device *pDevice)
       discard = !last->writes_position;
       clips = last->clip_distances;
    }
-   if (last && last->no_rasterized_stream)
+   if ((last && last->no_rasterized_stream) ||
+       (pDevice->bound_empty_gs && pDevice->bound_empty_gs->no_rasterized_stream))
       discard = true;
 
    if (pDevice->bound_rasterizer) {
       handle = pDevice->bound_rasterizer->handle;
-      variants = pDevice->bound_rasterizer->variants;
+      variants = pDevice->bound_rasterizer->variants[stream];
       state = pDevice->bound_rasterizer->state;
    } else {
       handle = pDevice->default_rasterizer_state;
-      variants = pDevice->default_rasterizer_variants;
+      variants = pDevice->default_rasterizer_variants[stream];
       state = pDevice->default_rasterizer_desc;
+   }
+
+   const uint8_t forced = pDevice->bound_rasterizer ? pDevice->bound_rasterizer->forced_samples : 0;
+   if (pDevice->fb.forced_samples != forced) {
+      pDevice->fb.forced_samples = forced;
+      BindFramebuffer(pDevice);
    }
 
    /* Triangles rasterize per sample on a multisampled target, and the sample
     * mask applies to the single sample of any other target. */
-   const bool multisample = util_framebuffer_get_num_samples(&pDevice->fb) > 1 ||
+   const bool multisample = forced ? forced > 1 :
+                            util_framebuffer_get_num_samples(&pDevice->fb) > 1 ||
                             !(pDevice->sample_mask & 1);
 
-   if (multisample || discard || clips) {
+   if (multisample || discard || clips || stream) {
       if (!variants[multisample][discard][clips]) {
          state.multisample = multisample;
          state.rasterizer_discard = discard;
+         state.rasterization_stream = stream;
          state.clip_plane_enable = (1u << clips) - 1;
          variants[multisample][discard][clips] = pipe->create_rasterizer_state(pipe, &state);
       }
@@ -263,9 +272,9 @@ ResolveShaderResources(Device *pDevice, mesa_shader_stage stage,
             }
          }
          views[i] = srv ? srv->handle : NULL;
-         /* A minimum LOD past the resource's last mip clamps every level away: it reads as zero. */
-         if (srv && srv->resource && !srv->resource->buffer && srv->resource->resource &&
-             srv->resource->min_lod > (float)srv->resource->resource->last_level)
+         /* A minimum LOD past the view's last mip clamps every level away: it reads as zero. */
+         if (views[i] && srv->resource && !srv->resource->buffer && !pipe->screen->caps.sampler_view_min_lod &&
+             srv->resource->min_lod > (float)views[i]->u.tex.last_level)
             views[i] = NULL;
       }
    }
@@ -278,47 +287,12 @@ ResolveShaderResources(Device *pDevice, mesa_shader_stage stage,
 static void
 ResolveState(Device *pDevice)
 {
-   if (pDevice->bound_empty_gs && pDevice->bound_vs &&
+   if (pDevice->bound_empty_gs && !pDevice->bound_ds && pDevice->bound_vs &&
        (pDevice->bound_vs->state.tokens || pDevice->bound_vs->is_nir)) {
-      Shader *gs = pDevice->bound_empty_gs;
-      Shader *vs = pDevice->bound_vs;
-      bool remapped = false;
-      struct pipe_context *pipe = pDevice->pipe;
-      if (!gs->output_resolved) {
-         for (unsigned i = 0; i < gs->state.stream_output.num_outputs; ++i) {
-            unsigned mapping =
-               ShaderFindOutputMapping(vs, gs->state.stream_output.output[i].register_index);
-            if (mapping != gs->state.stream_output.output[i].register_index) {
-               gs->state.stream_output.output[i].register_index = mapping;
-               remapped = true;
-            }
-         }
-         if (remapped && pDevice->so_variant_gs == gs)
-            pDevice->so_variant_vs = NULL;
-         gs->output_resolved = true;
-      }
-      if (pDevice->so_variant_vs != vs || pDevice->so_variant_gs != gs) {
-         void *previous = pDevice->so_variant_handle;
+      void *variant = GetStreamOutputVariant(pDevice, pDevice->bound_vs, 0, 0);
 
-         if (vs->is_nir) {
-#if HAVE_VKD3D_SHADER
-            pDevice->so_variant_handle =
-               ShaderCreatePipeStateFromNIR(pDevice, vs, &gs->state.stream_output, 0, 0);
-#endif
-         } else {
-            struct pipe_shader_state state = vs->state;
-            state.stream_output = gs->state.stream_output;
-            pDevice->so_variant_handle = pipe->create_vs_state(pipe, &state);
-         }
-         pDevice->so_variant_vs = vs;
-         pDevice->so_variant_gs = gs;
-         pipe->bind_vs_state(pipe, pDevice->so_variant_handle);
-         if (previous)
-            pipe->delete_vs_state(pipe, previous);
-      } else {
-         pipe->bind_vs_state(pipe, pDevice->so_variant_handle);
-      }
-      pipe->bind_gs_state(pipe, NULL);
+      if (variant)
+         pDevice->pipe->bind_vs_state(pDevice->pipe, variant);
    }
    ResolveDomainShaderVariant(pDevice);
    update_velems(pDevice);
@@ -328,7 +302,11 @@ ResolveState(Device *pDevice)
    ResolveShaderResources(pDevice, MESA_SHADER_TESS_EVAL, pDevice->bound_ds);
    ResolveShaderResources(pDevice, MESA_SHADER_GEOMETRY, pDevice->bound_gs);
    ResolveShaderResources(pDevice, MESA_SHADER_FRAGMENT, pDevice->bound_ps);
-   ResolveStageUnorderedAccessViews(pDevice, MESA_SHADER_FRAGMENT);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_VERTEX, pDevice->bound_vs);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_TESS_CTRL, pDevice->bound_hs);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_TESS_EVAL, pDevice->bound_ds);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_GEOMETRY, pDevice->bound_gs);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_FRAGMENT, pDevice->bound_ps);
 
    if (pDevice->vbuffers_changed) {
       cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
@@ -374,12 +352,9 @@ CountDraw(Device *pDevice, unsigned count, unsigned instances)
       pDevice->gs_invocations += primitives;
    if (pDevice->ps_bound)
       pDevice->ps_draws++;
-   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
-      if (pDevice->so_targets[i]) {
-         pDevice->so_draws++;
-         break;
-      }
-   }
+   if (pDevice->bound_empty_gs ||
+       (pDevice->bound_gs && pDevice->bound_gs->state.stream_output.num_outputs))
+      pDevice->so_draws++;
 }
 
 
@@ -389,9 +364,11 @@ create_null_index_buffer(struct pipe_context *ctx, uint num_indices,
                          unsigned *ib_offset)
 {
    unsigned buf_size = num_indices * sizeof(unsigned);
-   unsigned *buf = (unsigned*)MALLOC(buf_size);
+   unsigned *buf = num_indices <= INT_MAX / sizeof(unsigned) ? (unsigned*)MALLOC(buf_size) : NULL;
    struct pipe_resource *ibuf;
 
+   if (!buf)
+      return NULL;
    memset(buf, 0, buf_size);
 
    ibuf = pipe_buffer_create_with_data(ctx,
@@ -473,12 +450,20 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
 
+   if (!IndexCount) {
+      return;
+   }
+
    /* XXX I don't think draw still needs this? */
    if (!pDevice->index_buffer) {
       null_ib =
          create_null_index_buffer(pDevice->pipe,
-                                  StartIndexLocation + IndexCount,
+                                  IndexCount,
                                   &restart_index, &index_size, &ib_offset);
+      if (!null_ib) {
+         return;
+      }
+      StartIndexLocation = 0;
    }
 
    ResolveState(pDevice);
@@ -580,7 +565,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
 
-   if (!InstanceCount) {
+   if (!InstanceCount || !IndexCountPerInstance) {
       return;
    }
 
@@ -588,8 +573,12 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
    if (!pDevice->index_buffer) {
       null_ib =
          create_null_index_buffer(pDevice->pipe,
-                                  StartIndexLocation + IndexCountPerInstance,
+                                  IndexCountPerInstance,
                                   &restart_index, &index_size, &ib_offset);
+      if (!null_ib) {
+         return;
+      }
+      StartIndexLocation = 0;
    }
 
    ResolveState(pDevice);
@@ -640,12 +629,13 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
    if (DrawSkipped(pDevice)) {
       return;
    }
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_stream_output_target *source =
+      pDevice->vertex_source ? pDevice->vertex_source->so_target : NULL;
    struct pipe_draw_info info;
    struct pipe_draw_indirect_info indirect;
 
-
-   if (!pDevice->draw_so_target) {
-      LOG_UNSUPPORTED("DrawAuto without a set source buffer!");
+   if (!source) {
       return;
    }
 
@@ -653,10 +643,24 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 
    ResolveState(pDevice);
 
+   if (pipe->stream_output_target_offset) {
+      const unsigned end = pipe->stream_output_target_offset(source);
+      const unsigned start = pDevice->vertex_buffers[0].buffer_offset;
+      const unsigned stride = pDevice->vertex_strides[0];
+      const unsigned count = stride && end > start ? (end - start) / stride : 0;
+
+      if (count) {
+         CountDraw(pDevice, count, 1);
+         cso_draw_arrays(pDevice->cso, pDevice->primitive, 0, count);
+      }
+      return;
+   }
+
    util_draw_init_info(&info);
    info.mode = pDevice->primitive;
    memset(&indirect, 0, sizeof indirect);
-   indirect.count_from_stream_output = pDevice->draw_so_target;
+   /* FIXME: the offset of the vertex buffer is not taken off the count */
+   indirect.count_from_stream_output = source;
 
    struct pipe_draw_start_count_bias draw = {};
    cso_draw_vbo(pDevice->cso, &info, 0, &indirect, &draw, 1);
@@ -700,7 +704,28 @@ DrawIndexedInstancedIndirect(
 {
    Device *pDevice = CastDevice(hDevice);
    struct pipe_resource *args_buf = CastPipeResource(hBufferForArgs);
-   if (!args_buf || !pDevice->index_buffer || DrawSkipped(pDevice))
+   if (!args_buf)
+      return;
+
+   /* A start index from the argument buffer replaces the one of the draw, so
+    * the offset of the index buffer has to be added to it here. */
+   if (!pDevice->index_buffer || pDevice->ib_offset) {
+      struct {
+         UINT IndexCountPerInstance, InstanceCount, StartIndexLocation;
+         INT BaseVertexLocation;
+         UINT StartInstanceLocation;
+      } args;
+
+      if (args_buf->width0 < sizeof args ||
+          AlignedByteOffsetForArgs > args_buf->width0 - sizeof args)
+         return;
+      pipe_buffer_read(pDevice->pipe, args_buf, AlignedByteOffsetForArgs, sizeof args, &args);
+      DrawIndexedInstanced(hDevice, args.IndexCountPerInstance, args.InstanceCount,
+                           args.StartIndexLocation, args.BaseVertexLocation,
+                           args.StartInstanceLocation);
+      return;
+   }
+   if (DrawSkipped(pDevice))
       return;
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
@@ -721,7 +746,6 @@ DrawIndexedInstancedIndirect(
    indirect.draw_count = 1;
 
    struct pipe_draw_start_count_bias draw = {};
-   draw.start = pDevice->ib_offset / pDevice->index_size;
    cso_draw_vbo(pDevice->cso, &info, 0, &indirect, &draw, 1);
 }
 
@@ -744,7 +768,7 @@ Dispatch(
       return;
 
    ResolveShaderResources(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs);
-   ResolveStageUnorderedAccessViews(pDevice, MESA_SHADER_COMPUTE);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs);
 
    struct pipe_grid_info grid = {};
    grid.block[0] = MAX2(pDevice->bound_cs->cs_block_size[0], 1u);
@@ -777,7 +801,7 @@ DispatchIndirect(
       return;
 
    ResolveShaderResources(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs);
-   ResolveStageUnorderedAccessViews(pDevice, MESA_SHADER_COMPUTE);
+   ResolveUnorderedAccessViews(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs);
 
    struct pipe_grid_info grid = {};
    grid.block[0] = MAX2(pDevice->bound_cs->cs_block_size[0], 1u);

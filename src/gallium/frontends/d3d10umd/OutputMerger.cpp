@@ -36,6 +36,7 @@
 
 #include "Debug.h"
 #include "Format.h"
+#include "Query.h"
 
 #include "util/u_framebuffer.h"
 #include "util/u_pack_color.h"
@@ -85,7 +86,8 @@ CreateRenderTargetView(
 {
    LOG_ENTRYPOINT();
 
-   struct pipe_resource *resource = CastPipeResource(pCreateRenderTargetView->hDrvResource);
+   struct pipe_resource *resource = PlaneOfView(CastResource(pCreateRenderTargetView->hDrvResource),
+                                                pCreateRenderTargetView->Format);
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
 
    struct pipe_surface desc;
@@ -244,6 +246,9 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
 
+   if (!CheckPredicate(CastDevice(hDevice)))
+      return;
+
    ConvertClearColor(surface->format, pColorRGBA, clear_color);
 
    if (surface->texture->target == PIPE_BUFFER) {
@@ -276,6 +281,49 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
 
 
 #if SUPPORT_D3D11
+static bool
+ClipClearRect(const D3D10_DDI_RECT &Rect, LONG Width, LONG Height, D3D10_DDI_RECT &Clipped)
+{
+   Clipped.left = CLAMP(Rect.left, 0, Width);
+   Clipped.top = CLAMP(Rect.top, 0, Height);
+   Clipped.right = CLAMP(Rect.right, 0, Width);
+   Clipped.bottom = CLAMP(Rect.bottom, 0, Height);
+   return Clipped.right > Clipped.left && Clipped.bottom > Clipped.top;
+}
+
+
+void
+ClearBufferRects(struct pipe_context *pipe, struct pipe_resource *buffer, enum pipe_format format,
+                 unsigned offset, unsigned num_elements, const FLOAT pColorRGBA[4],
+                 const D3D10_DDI_RECT *pRects, UINT NumRects)
+{
+   const D3D10_DDI_RECT all = { 0, 0, (LONG)num_elements, 1 };
+   const unsigned element_size = util_format_get_blocksize(format);
+   union pipe_color_union clear_color = {};
+   union util_color packed = {};
+   D3D10_DDI_RECT clipped;
+
+   assert(buffer->target == PIPE_BUFFER);
+   assert(element_size && num_elements <= LONG_MAX);
+   ConvertClearColor(format, pColorRGBA, clear_color);
+   util_pack_color_union(format, &packed, &clear_color);
+   if (!NumRects) {
+      pRects = &all;
+      NumRects = 1;
+   }
+   for (UINT i = 0; i < NumRects; ++i) {
+      if (!ClipClearRect(pRects[i], all.right, all.bottom, clipped))
+         continue;
+      const unsigned start = offset + (unsigned)clipped.left * element_size;
+      const unsigned size = (unsigned)(clipped.right - clipped.left) * element_size;
+      if (pipe->clear_buffer)
+         pipe->clear_buffer(pipe, buffer, start, size, &packed, element_size);
+      else
+         u_default_clear_buffer(pipe, buffer, start, size, &packed, element_size);
+   }
+}
+
+
 void
 ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,                      // IN
                            D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
@@ -286,30 +334,73 @@ ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,                      // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
+   D3D10_DDI_RECT clipped;
 
-   if (!NumRects || surface->texture->target == PIPE_BUFFER) {
-      /* TODO: clear only the rectangles' elements of a buffer render target view */
+   if (!CheckPredicate(CastDevice(hDevice)))
+      return;
+
+   if (!NumRects) {
       FLOAT color[4] = {pColorRGBA[0], pColorRGBA[1], pColorRGBA[2], pColorRGBA[3]};
       ClearRenderTargetView(hDevice, hRenderTargetView, color);
       return;
    }
 
+   if (surface->texture->target == PIPE_BUFFER) {
+      const RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+      ClearBufferRects(pipe, surface->texture, surface->format,
+                       pRTView->buffer_first_element * util_format_get_blocksize(surface->format),
+                       pRTView->buffer_num_elements, pColorRGBA, pRects, NumRects);
+      return;
+   }
+
    ConvertClearColor(surface->format, pColorRGBA, clear_color);
-   const LONG width = (LONG)pipe_surface_width(surface);
-   const LONG height = (LONG)pipe_surface_height(surface);
    for (UINT i = 0; i < NumRects; ++i) {
-      const LONG left = CLAMP(pRects[i].left, 0, width);
-      const LONG top = CLAMP(pRects[i].top, 0, height);
-      const LONG right = CLAMP(pRects[i].right, 0, width);
-      const LONG bottom = CLAMP(pRects[i].bottom, 0, height);
-      if (right <= left || bottom <= top)
+      if (!ClipClearRect(pRects[i], (LONG)pipe_surface_width(surface),
+                         (LONG)pipe_surface_height(surface), clipped))
          continue;
       pipe->clear_render_target(pipe, surface, &clear_color,
-                                (unsigned)left, (unsigned)top,
-                                (unsigned)(right - left), (unsigned)(bottom - top),
+                                (unsigned)clipped.left, (unsigned)clipped.top,
+                                (unsigned)(clipped.right - clipped.left),
+                                (unsigned)(clipped.bottom - clipped.top),
                                 true);
    }
 }
+
+
+void
+ClearTextureRects(struct pipe_context *pipe, const struct pipe_image_view *view,
+                  const FLOAT pColorRGBA[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
+{
+   struct pipe_resource *texture = view->resource;
+   const unsigned level = view->u.tex.level;
+   const D3D10_DDI_RECT all = { 0, 0, (LONG)u_minify(texture->width0, level),
+                                (LONG)u_minify(texture->height0, level) };
+   union pipe_color_union clear_color = {};
+   union util_color packed = {};
+   D3D10_DDI_RECT clipped;
+
+   assert(texture->target != PIPE_BUFFER);
+   assert(view->u.tex.last_layer >= view->u.tex.first_layer);
+   ConvertClearColor(view->format, pColorRGBA, clear_color);
+   util_pack_color_union(view->format, &packed, &clear_color);
+   if (!NumRects) {
+      pRects = &all;
+      NumRects = 1;
+   }
+   for (UINT i = 0; i < NumRects; ++i) {
+      if (!ClipClearRect(pRects[i], all.right, all.bottom, clipped))
+         continue;
+      struct pipe_box box = {};
+      box.x = clipped.left;
+      box.y = clipped.top;
+      box.z = view->u.tex.first_layer;
+      box.width = clipped.right - clipped.left;
+      box.height = clipped.bottom - clipped.top;
+      box.depth = view->u.tex.last_layer - view->u.tex.first_layer + 1;
+      pipe->clear_texture(pipe, texture, level, &box, &packed);
+   }
+}
+
 #endif
 
 
@@ -442,6 +533,9 @@ ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,                      // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_surface *surface = CastPipeDepthStencilView(hDepthStencilView);
+
+   if (!CheckPredicate(CastDevice(hDevice)))
+      return;
 
    unsigned flags = 0;
    if (Flags & D3D10_DDI_CLEAR_DEPTH) {
@@ -605,6 +699,34 @@ translateBlend(Device *pDevice,
 }
 
 
+/* A pixel shader that writes its own coverage mask turns alpha to coverage off. */
+static void
+CreateBlendHandles(struct pipe_context *pipe, BlendState *pBlendState, struct pipe_blend_state *state)
+{
+   pBlendState->handle = pipe->create_blend_state(pipe, state);
+   pBlendState->plain_handle = NULL;
+   if (state->alpha_to_coverage) {
+      state->alpha_to_coverage = 0;
+      pBlendState->plain_handle = pipe->create_blend_state(pipe, state);
+   }
+}
+
+
+void
+BindBlendState(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   BlendState *pBlendState = pDevice->bound_blend;
+
+   if (!pBlendState)
+      return;
+   if (pBlendState->plain_handle && pDevice->bound_ps && pDevice->bound_ps->writes_sample_mask)
+      pipe->bind_blend_state(pipe, pBlendState->plain_handle);
+   else
+      pipe->bind_blend_state(pipe, pBlendState->handle);
+}
+
+
 /*
  * ----------------------------------------------------------------------
  *
@@ -676,7 +798,7 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
 
    state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
 
-   pBlendState->handle = pipe->create_blend_state(pipe, &state);
+   CreateBlendHandles(pipe, pBlendState, &state);
 }
 
 
@@ -743,7 +865,7 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
    struct pipe_blend_state state;
 
    TranslateBlendDesc1(pDevice, pBlendDesc, state);
-   pBlendState->handle = pipe->create_blend_state(pipe, &state);
+   CreateBlendHandles(pipe, pBlendState, &state);
 }
 
 
@@ -817,7 +939,7 @@ CreateBlendState11_1(D3D10DDI_HDEVICE hDevice,                      // IN
       state.logicop_enable = 1;
       state.logicop_func = translateLogicOp(pBlendDesc->RenderTarget[0].LogicOp);
    }
-   pBlendState->handle = pipe->create_blend_state(pipe, &state);
+   CreateBlendHandles(pipe, pBlendState, &state);
 }
 #endif
 
@@ -843,6 +965,10 @@ DestroyBlendState(D3D10DDI_HDEVICE hDevice,           // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    BlendState *pBlendState = CastBlendState(hBlendState);
 
+   if (CastDevice(hDevice)->bound_blend == pBlendState)
+      CastDevice(hDevice)->bound_blend = NULL;
+   if (pBlendState->plain_handle)
+      pipe->delete_blend_state(pipe, pBlendState->plain_handle);
    pipe->delete_blend_state(pipe, pBlendState->handle);
 }
 
@@ -895,7 +1021,11 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
       state = pDevice->default_blend_state;
    }
 
-   pipe->bind_blend_state(pipe, state);
+   pDevice->bound_blend = hState.pDrvPrivate ? CastBlendState(hState) : NULL;
+   if (pDevice->bound_blend)
+      BindBlendState(pDevice);
+   else
+      pipe->bind_blend_state(pipe, state);
 
    struct pipe_blend_color color;
    color.color[0] = pBlendFactor[0];
@@ -961,7 +1091,29 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
 
    UpdateFramebufferSize(pDevice);
 
-   pipe->set_framebuffer_state(pipe, &pDevice->fb);
+   BindFramebuffer(pDevice);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * BindFramebuffer --
+ *
+ *    Pass the bound views to the context.  Rasterizing at a forced
+ *    sample count uses no depth buffer.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+void
+BindFramebuffer(Device *pDevice)
+{
+   struct pipe_framebuffer_state fb = pDevice->fb;
+
+   if (fb.forced_samples)
+      memset(&fb.zsbuf, 0, sizeof fb.zsbuf);
+   pDevice->pipe->set_framebuffer_state(pDevice->pipe, &fb);
 }
 
 

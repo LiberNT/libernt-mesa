@@ -74,6 +74,8 @@ struct softgpu_d3d_winsys
 {
    struct sw_winsys base;
    struct pipe_screen *outer_screen;
+   struct pipe_screen *inner_screen;
+   void (*destroy_screen)(struct pipe_screen *screen);
    bool has_kmt;
    bool is_llvmpipe;
    bool present_flushed;
@@ -527,6 +529,20 @@ softgpu_sw_destroy(struct sw_winsys *_ws)
    FREE(ws);
 }
 
+/* llvmpipe leaves the winsys to whoever created it, so the screen takes it down. */
+static void
+softgpu_destroy_screen(struct pipe_screen *screen)
+{
+   struct softgpu_d3d_winsys *ws;
+
+   mtx_lock(&g_registry_lock);
+   for (ws = g_registry_head; ws->inner_screen != screen; ws = ws->next)
+      assert(ws->next != NULL);
+   mtx_unlock(&g_registry_lock);
+   ws->destroy_screen(screen);
+   softgpu_sw_destroy(&ws->base);
+}
+
 struct pipe_screen *
 d3d10_create_screen(void *adapter, void *device, const void *callbacks);
 
@@ -612,8 +628,12 @@ d3d10_create_screen(void *adapter, void *device, const void *callbacks)
 
    if (!driver[0] || strcmp(driver, "llvmpipe") == 0) {
       screen = llvmpipe_create_screen(&ws->base);
-      if (screen != NULL)
+      if (screen != NULL) {
          ws->is_llvmpipe = true;
+         ws->inner_screen = screen;
+         ws->destroy_screen = screen->destroy;
+         screen->destroy = softgpu_destroy_screen;
+      }
    }
 
    if (screen == NULL) {
@@ -638,7 +658,8 @@ d3d10_get_pipeline_support_caps(void)
 {
    return D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
           D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
+          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
+          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
 }
 
 void *
@@ -668,11 +689,28 @@ d3d10_finish_present(struct pipe_context *pipe)
       ws->present_flushed = true;
 }
 
+/* Both software drivers place the chroma plane at the next 4 KiB boundary after the luma plane. */
+#define SOFTGPU_PLANE_ALIGNMENT 4096u
+
 static bool
-softgpu_needs_user_memory(const struct pipe_resource *templ)
+softgpu_chroma_template(DXGI_FORMAT format, const struct pipe_resource *templ, struct pipe_resource *chroma)
 {
-   return templ->target != PIPE_TEXTURE_2D || templ->last_level != 0 ||
-          templ->array_size != 1 || templ->depth0 != 1 || templ->nr_samples > 1;
+   if (format != DXGI_FORMAT_NV12)
+      return false;
+   assert(templ->format == PIPE_FORMAT_R8_UNORM && !((templ->width0 | templ->height0) & 1));
+   *chroma = *templ;
+   chroma->format = PIPE_FORMAT_R8G8_UNORM;
+   chroma->width0 /= 2;
+   chroma->height0 /= 2;
+   return true;
+}
+
+static bool
+softgpu_needs_user_memory(DXGI_FORMAT format, const struct pipe_resource *templ)
+{
+   return format == DXGI_FORMAT_NV12 || templ->target != PIPE_TEXTURE_2D || templ->last_level != 0 ||
+          templ->array_size != 1 || templ->depth0 != 1 || templ->nr_samples > 1 ||
+          util_format_is_compressed(templ->format);
 }
 
 static void
@@ -700,6 +738,8 @@ static struct pipe_resource *
 softgpu_wrap_user_allocation(struct softgpu_d3d_winsys *ws,
                              struct pipe_screen *screen,
                              const struct pipe_resource *templ,
+                             const struct pipe_resource *chroma,
+                             uint64_t chroma_offset,
                              D3DKMT_HANDLE allocation,
                              HANDLE runtime_resource,
                              uint64_t byte_size,
@@ -724,6 +764,12 @@ softgpu_wrap_user_allocation(struct softgpu_d3d_winsys *ws,
    }
 
    resource = screen->resource_from_user_memory(screen, templ, lock_args.pData);
+   if (resource && chroma_offset) {
+      assert(!resource->next && chroma_offset < byte_size);
+      resource->next = screen->resource_from_user_memory(screen, chroma, (uint8_t *)lock_args.pData + chroma_offset);
+      if (!resource->next)
+         pipe_resource_reference(&resource, NULL);
+   }
    if (!resource) {
       softgpu_release_user_allocation(ws, allocation, NULL, false);
       FREE(entry);
@@ -743,23 +789,43 @@ softgpu_wrap_user_allocation(struct softgpu_d3d_winsys *ws,
    return resource;
 }
 
+static uint64_t
+softgpu_plane_size(struct pipe_screen *screen, const struct pipe_resource *templ)
+{
+   uint64_t size = 0;
+   struct pipe_resource *probe = screen->resource_create_unbacked(screen, templ, &size);
+
+   if (!probe)
+      return 0;
+   pipe_resource_reference(&probe, NULL);
+   return size;
+}
+
 static bool
 softgpu_user_layout_size(struct pipe_screen *screen,
                          const struct pipe_resource *templ,
-                         uint64_t *size_out)
+                         const struct pipe_resource *chroma,
+                         uint64_t *size_out,
+                         uint64_t *chroma_offset)
 {
-   struct pipe_resource *probe;
-   uint64_t size = 0;
+   uint64_t size, chroma_size;
 
    *size_out = 0;
+   *chroma_offset = 0;
    if (!screen->resource_create_unbacked || !screen->resource_from_user_memory)
       return false;
-   probe = screen->resource_create_unbacked(screen, templ, &size);
-   if (!probe)
-      return false;
-   pipe_resource_reference(&probe, NULL);
+   size = softgpu_plane_size(screen, templ);
    if (!size || size > SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE)
       return false;
+   if (chroma) {
+      chroma_size = softgpu_plane_size(screen, chroma);
+      if (!chroma_size)
+         return false;
+      *chroma_offset = align64(size, SOFTGPU_PLANE_ALIGNMENT);
+      size = *chroma_offset + chroma_size;
+      if (size > SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE)
+         return false;
+   }
    *size_out = size;
    return true;
 }
@@ -772,18 +838,20 @@ softgpu_create_user_resource(struct softgpu_d3d_winsys *ws,
                              HANDLE runtime_resource,
                              D3DKMT_HANDLE *allocation_out)
 {
-   struct pipe_resource layout = *templ;
+   struct pipe_resource layout = *templ, chroma;
    SOFTGPU_SWD3D_ALLOCATION_DATA sw_priv;
    D3DDDI_ALLOCATIONINFO alloc_info;
    D3DDDICB_ALLOCATE allocate;
    struct pipe_resource *resource;
-   uint64_t size;
+   uint64_t size, chroma_offset;
+   bool planar;
    HRESULT hr;
 
    if (!ws->has_kmt || !runtime_resource)
       return NULL;
-   layout.bind &= ~PIPE_BIND_SHARED;
-   if (!softgpu_user_layout_size(screen, &layout, &size))
+   layout.bind &= ~(PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT);
+   planar = softgpu_chroma_template(desc->Format, &layout, &chroma);
+   if (!softgpu_user_layout_size(screen, &layout, planar ? &chroma : NULL, &size, &chroma_offset))
       return NULL;
 
    memset(&sw_priv, 0, sizeof(sw_priv));
@@ -821,7 +889,7 @@ softgpu_create_user_resource(struct softgpu_d3d_winsys *ws,
    if (FAILED(hr) || !alloc_info.hAllocation)
       return NULL;
 
-   resource = softgpu_wrap_user_allocation(ws, screen, &layout, alloc_info.hAllocation,
+   resource = softgpu_wrap_user_allocation(ws, screen, &layout, &chroma, chroma_offset, alloc_info.hAllocation,
                                            runtime_resource, size, true);
    if (!resource) {
       softgpu_release_user_allocation(ws, 0, runtime_resource, true);
@@ -885,9 +953,7 @@ d3d10_create_resource(struct pipe_screen *screen,
    ws = softgpu_winsys_from_screen(screen);
    if (!ws)
       return NULL;
-   if (!desc->Primary &&
-       (templ->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT)) == 0 &&
-       softgpu_needs_user_memory(templ)) {
+   if (!desc->Primary && softgpu_needs_user_memory(desc->Format, templ)) {
       D3DKMT_HANDLE user_allocation = 0;
       resource = softgpu_create_user_resource(ws, screen, templ, desc,
                                               (HANDLE)runtime_resource,
@@ -1045,14 +1111,17 @@ d3d10_open_resource(struct pipe_screen *screen,
       return NULL;
 
    allocation = open_resource->pOpenAllocationInfo[0].hAllocation;
-   if (softgpu_needs_user_memory(templ)) {
-      struct pipe_resource layout = *templ;
-      uint64_t size;
+   if (softgpu_needs_user_memory(parsed.Format, templ)) {
+      struct pipe_resource layout = *templ, chroma;
+      uint64_t size, chroma_offset;
+      bool planar;
 
       layout.bind &= ~PIPE_BIND_SHARED;
-      if (!softgpu_user_layout_size(screen, &layout, &size) || size > byte_size)
+      planar = softgpu_chroma_template(parsed.Format, &layout, &chroma);
+      if (!softgpu_user_layout_size(screen, &layout, planar ? &chroma : NULL, &size, &chroma_offset) ||
+          size > byte_size)
          return NULL;
-      resource = softgpu_wrap_user_allocation(ws, screen, &layout, allocation,
+      resource = softgpu_wrap_user_allocation(ws, screen, &layout, &chroma, chroma_offset, allocation,
                                               NULL, size, false);
       if (resource && allocation_out)
          *allocation_out = allocation;
@@ -1079,6 +1148,49 @@ d3d10_open_resource(struct pipe_screen *screen,
       *allocation_out = allocation;
    return resource;
 }
+
+#ifdef GALLIUM_LLVMPIPE
+/* Layered buffers live in shared memory instead of a display target. */
+static bool
+softgpu_rotate_user_resources_locked(struct softgpu_d3d_winsys *ws,
+                                     struct pipe_resource *const *resources,
+                                     void *const *runtime_resources,
+                                     unsigned count)
+{
+   struct softgpu_user_resource *entries[16];
+   D3DKMT_HANDLE first_allocation;
+   void *first_data;
+
+   for (unsigned i = 0; i < count; ++i) {
+      struct softgpu_user_resource *entry = ws->user_list;
+
+      while (entry && entry->resource != resources[i])
+         entry = entry->next;
+      if (!entry || !entry->owner || entry->runtime_resource != (HANDLE)runtime_resources[i] ||
+          !llvmpipe_resource_is_texture(resources[i]) ||
+          resources[i]->target != resources[0]->target ||
+          resources[i]->format != resources[0]->format ||
+          resources[i]->width0 != resources[0]->width0 ||
+          resources[i]->height0 != resources[0]->height0 ||
+          resources[i]->depth0 != resources[0]->depth0 ||
+          resources[i]->array_size != resources[0]->array_size ||
+          resources[i]->last_level != resources[0]->last_level ||
+          resources[i]->nr_samples != resources[0]->nr_samples)
+         return false;
+      entries[i] = entry;
+   }
+
+   first_data = llvmpipe_resource(resources[0])->tex_data;
+   first_allocation = entries[0]->allocation;
+   for (unsigned i = 0; i + 1 < count; ++i) {
+      llvmpipe_resource(resources[i])->tex_data = llvmpipe_resource(resources[i + 1])->tex_data;
+      entries[i]->allocation = entries[i + 1]->allocation;
+   }
+   llvmpipe_resource(resources[count - 1])->tex_data = first_data;
+   entries[count - 1]->allocation = first_allocation;
+   return true;
+}
+#endif
 
 bool
 d3d10_rotate_resource_identities(struct pipe_context *pipe,
@@ -1121,8 +1233,14 @@ d3d10_rotate_resource_identities(struct pipe_context *pipe,
          }
       }
       if (!found) {
+         bool rotated = false;
+
+#ifdef GALLIUM_LLVMPIPE
+         if (i == 0 && ws->is_llvmpipe)
+            rotated = softgpu_rotate_user_resources_locked(ws, resources, runtime_resources, count);
+#endif
          mtx_unlock(&ws->lock);
-         return false;
+         return rotated;
       }
       if (i > 0 && (found->width != targets[0]->width ||
                     found->height != targets[0]->height ||

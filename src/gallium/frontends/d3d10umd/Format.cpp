@@ -291,6 +291,93 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
 
 
 enum pipe_format
+DepthStencilSamplerViewFormat(struct pipe_screen *screen,
+                              struct pipe_resource *resource,
+                              DXGI_FORMAT view_format,
+                              enum pipe_format format)
+{
+   bool stencil;
+   enum pipe_format view;
+
+   if (!util_format_is_depth_or_stencil(resource->format))
+      return format;
+
+   stencil = view_format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+             view_format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+   view = stencil ? util_format_stencil_only(resource->format) :
+                    util_format_get_depth_only(resource->format);
+   if (view != PIPE_FORMAT_NONE &&
+       util_format_get_blocksize(view) == util_format_get_blocksize(resource->format) &&
+       screen->is_format_supported(screen, view, resource->target,
+                                   resource->nr_samples, resource->nr_samples,
+                                   PIPE_BIND_SAMPLER_VIEW))
+      return view;
+   return format;
+}
+
+
+/* A depth view holds its value in red and a stencil view in green; the other colors read 0 and alpha reads 1. */
+unsigned
+DepthStencilSamplerViewSwizzle(struct pipe_resource *resource,
+                               DXGI_FORMAT view_format,
+                               unsigned swizzle)
+{
+   bool stencil;
+
+   if (!util_format_is_depth_or_stencil(resource->format) || swizzle > PIPE_SWIZZLE_W)
+      return swizzle;
+
+   stencil = view_format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+             view_format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+   if (swizzle == PIPE_SWIZZLE_W)
+      return PIPE_SWIZZLE_1;
+   return swizzle == (stencil ? PIPE_SWIZZLE_Y : PIPE_SWIZZLE_X) ? swizzle : PIPE_SWIZZLE_0;
+}
+
+
+/* One plane of a depth format and the extended-range display format are never multisampled. */
+bool
+FormatMultisamples(DXGI_FORMAT Format)
+{
+   switch (Format) {
+   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+   case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+      return false;
+   default:
+      return true;
+   }
+}
+
+bool
+FormatAllowsTypedStore(DXGI_FORMAT Format)
+{
+   switch (Format) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+   case DXGI_FORMAT_R32G32B32_TYPELESS:
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+   case DXGI_FORMAT_R32G32_TYPELESS:
+   case DXGI_FORMAT_R32G8X24_TYPELESS:
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+   case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+   case DXGI_FORMAT_R16G16_TYPELESS:
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_R8G8_TYPELESS:
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_R8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+      return false;
+   default:
+      return !util_format_is_srgb(FormatTranslate(Format, false));
+   }
+}
+
+enum pipe_format
 FormatCompressedSource(DXGI_FORMAT Format, enum pipe_format storage)
 {
    enum pipe_format source = FormatTranslate(Format, false);
@@ -374,6 +461,10 @@ FormatTranslateSupported(struct pipe_screen *screen,
                          unsigned bind)
 {
    enum pipe_format format = FormatTranslate(Format, depth);
+
+   /* The unordered access views of this one are all of R32 formats. */
+   if (Format == DXGI_FORMAT_B8G8R8X8_TYPELESS)
+      bind &= ~PIPE_BIND_SHADER_IMAGE;
 
    if (format != PIPE_FORMAT_NONE &&
        screen->is_format_supported(screen, format, target,

@@ -45,6 +45,7 @@
 #include "lp_flush.h"
 #include "lp_screen.h"
 #include "lp_context.h"
+#include "lp_rast.h"
 #include "lp_state.h"
 #include "lp_state_fs.h"
 #include "lp_state_setup.h"
@@ -541,6 +542,28 @@ set_noalias(LLVMBuilderRef builder,
 }
 
 
+/* The edges are set up from positions on the subpixel grid, so the attributes are as well. */
+static LLVMValueRef
+snap_position(struct gallivm_state *gallivm,
+              struct lp_build_context *bld,
+              LLVMValueRef position)
+{
+   LLVMBuilderRef b = gallivm->builder;
+   LLVMTypeRef index_type = LLVMInt32TypeInContext(gallivm->context);
+   LLVMValueRef snapped =
+      LLVMBuildFMul(b, position, lp_build_const_vec(gallivm, bld->type, FIXED_ONE), "");
+   LLVMValueRef shuffles[4];
+
+   assert(bld->type.length == ARRAY_SIZE(shuffles));
+   snapped = lp_build_round(bld, snapped);
+   snapped = LLVMBuildFMul(b, snapped, lp_build_const_vec(gallivm, bld->type, 1.0 / FIXED_ONE), "");
+   for (unsigned i = 0; i < ARRAY_SIZE(shuffles); i++)
+      shuffles[i] = LLVMConstInt(index_type, i < 2 ? i : i + ARRAY_SIZE(shuffles), 0);
+   return LLVMBuildShuffleVector(b, snapped, position,
+                                 LLVMConstVector(shuffles, ARRAY_SIZE(shuffles)), "snapped");
+}
+
+
 static void
 init_args(struct gallivm_state *gallivm,
           const struct lp_setup_variant_key *key,
@@ -565,6 +588,8 @@ init_args(struct gallivm_state *gallivm,
    /* The internal position input is in slot zero:
     */
    load_attribute(gallivm, args, key, 0, attr_pos);
+   for (unsigned i = 0; i < ARRAY_SIZE(attr_pos); i++)
+      attr_pos[i] = snap_position(gallivm, &bld, attr_pos[i]);
 
    pixel_center = lp_build_const_vec(gallivm, typef4,
                                      key->pixel_center_half ? 0.5 : 0.0);
@@ -842,7 +867,7 @@ lp_make_setup_variant_key(const struct llvmpipe_context *lp,
        !rast->offset_units_unscaled) {
       /* Ensure correct rounding if a unorm format is used. */
       float adjustment =
-         lp->floating_point_depth
+         lp->floating_point_depth || rast->offset_units_exact
          ? 0
          : (rast->offset_units > 0.0f ? 0.5f : -0.5f);
 

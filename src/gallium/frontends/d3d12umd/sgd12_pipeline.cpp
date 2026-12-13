@@ -14,6 +14,8 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 
+#include <algorithm>
+
 static bool
 sgd12_stage_visible(D3D12DDI_SHADER_VISIBILITY visibility, mesa_shader_stage stage)
 {
@@ -291,24 +293,47 @@ sgd12_convert_signatures(const D3D12DDIARG_SIGNATURE_ENTRY_0012 *src, UINT count
    }
 }
 
+static bool
+sgd12_resolve_stream_output(struct sgd12_shader *shader)
+{
+   assert(shader->has_so && !shader->passthrough);
+   for (unsigned i = 0; i < shader->so_info.num_outputs; ++i) {
+      struct pipe_stream_output *output = &shader->so_info.output[i];
+      const uint8_t slot = shader->output_slots[output->stream][output->register_index];
+
+      if (slot == 0xff)
+         return false;
+      output->register_index = slot;
+   }
+   return true;
+}
+
 static void
 sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
                      const D3D12DDIARG_CREATE_SHADER_0026 *args,
                      const struct pipe_stream_output_info *so_info,
+                     unsigned rasterized_stream,
                      D3D12DDI_HSHADER shader_handle)
 {
    struct sgd12_shader *shader = new (shader_handle.pDrvPrivate) sgd12_shader();
    shader->id = (uint64_t)InterlockedIncrement64(&device->next_shader_id);
    shader->stage = stage;
    shader->failed = true;
+   shader->rasterized_stream = (uint8_t)rasterized_stream;
    if (so_info) {
       shader->so_info = *so_info;
       shader->has_so = true;
    }
-   if (!args || !args->pShaderCode)
+   if (!args)
       return;
+   if (!args->pShaderCode) {
+      shader->passthrough = shader->has_so;
+      shader->failed = !shader->has_so;
+      return;
+   }
 
    std::vector<D3D10DDIARG_SIGNATURE_ENTRY> in_sig, out_sig, patch_sig;
+   std::vector<UINT> out_streams;
    if (stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL) {
       if (args->IOSignatures.Tessellation) {
          sgd12_convert_signatures(args->IOSignatures.Tessellation->pInputSignature,
@@ -323,14 +348,19 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
                                args->IOSignatures.Standard->NumInputSignatureEntries, in_sig);
       sgd12_convert_signatures(args->IOSignatures.Standard->pOutputSignature,
                                args->IOSignatures.Standard->NumOutputSignatureEntries, out_sig);
+      for (UINT i = 0; i < out_sig.size(); ++i)
+         out_streams.push_back(args->IOSignatures.Standard->pOutputSignature[i].Stream);
    }
+   if (std::all_of(out_streams.begin(), out_streams.end(), [](UINT stream) { return !stream; }))
+      out_streams.clear();
+   const struct shader_streams streams = { out_streams.empty() ? NULL : out_streams.data(), rasterized_stream };
 
    struct vkd3d_shader_code dxbc = {};
    if (!ShaderNIRWrapDxbc(args->pShaderCode, stage,
                           in_sig.empty() ? NULL : in_sig.data(), (UINT)in_sig.size(),
                           out_sig.empty() ? NULL : out_sig.data(), (UINT)out_sig.size(),
                           patch_sig.empty() ? NULL : patch_sig.data(), (UINT)patch_sig.size(),
-                          &dxbc)) {
+                          &streams, &dxbc)) {
       sgd12_set_error(device, E_INVALIDARG);
       return;
    }
@@ -465,19 +495,28 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
    const bool ok = ShaderNIRCompileSpirv(&dxbc, source, stage,
                                          vk_bindings.data(), (unsigned)vk_bindings.size(),
                                          uav_counters.data(), (unsigned)uav_counters.size(),
-                                         NULL, 0, &spirv);
+                                         NULL, 0, &streams, &spirv);
    vkd3d_shader_free_shader_code(&dxbc);
    if (!ok) {
       sgd12_set_error(device, E_INVALIDARG);
       return;
    }
 
-   nir_shader *nir = ShaderNIRFromSpirv(device->screen, stage, &spirv,
+   const struct shader_signatures signatures = { in_sig.data(), (unsigned)in_sig.size(),
+                                                out_sig.data(), (unsigned)out_sig.size(), streams };
+   nir_shader *nir = ShaderNIRFromSpirv(device->screen, stage, &spirv, &signatures,
                                         shader->vs_input_driver_loc, &shader->num_vs_inputs,
-                                        shader->counter_base);
+                                        shader->counter_base, 0);
    vkd3d_shader_free_shader_code(&spirv);
    if (!nir) {
       sgd12_set_error(device, E_OUTOFMEMORY);
+      return;
+   }
+
+   ShaderNIRMapOutputs(nir, &signatures, shader->output_slots);
+   if (shader->has_so && !sgd12_resolve_stream_output(shader)) {
+      ralloc_free(nir);
+      sgd12_set_error(device, E_INVALIDARG);
       return;
    }
 
@@ -505,37 +544,37 @@ sgd12_calc_shader_size(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_
 static VOID APIENTRY
 sgd12_create_vs(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER shader)
 {
-   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_VERTEX, args, NULL, shader);
+   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_VERTEX, args, NULL, 0, shader);
 }
 
 static VOID APIENTRY
 sgd12_create_ps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER shader)
 {
-   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_FRAGMENT, args, NULL, shader);
+   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_FRAGMENT, args, NULL, 0, shader);
 }
 
 static VOID APIENTRY
 sgd12_create_gs(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER shader)
 {
-   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_GEOMETRY, args, NULL, shader);
+   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_GEOMETRY, args, NULL, 0, shader);
 }
 
 static VOID APIENTRY
 sgd12_create_hs(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER shader)
 {
-   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_TESS_CTRL, args, NULL, shader);
+   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_TESS_CTRL, args, NULL, 0, shader);
 }
 
 static VOID APIENTRY
 sgd12_create_ds(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER shader)
 {
-   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_TESS_EVAL, args, NULL, shader);
+   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_TESS_EVAL, args, NULL, 0, shader);
 }
 
 static VOID APIENTRY
 sgd12_create_cs(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER shader)
 {
-   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_COMPUTE, args, NULL, shader);
+   sgd12_compile_shader(sgd12_device_from(handle), MESA_SHADER_COMPUTE, args, NULL, 0, shader);
 }
 
 static SIZE_T APIENTRY
@@ -554,13 +593,16 @@ sgd12_create_gs_so(D3D12DDI_HDEVICE handle,
    struct sgd12_device *device = sgd12_device_from(handle);
    struct pipe_stream_output_info so = {};
 
+   const bool rasterized = args && args->RasterizedStream < D3D10UMD_MAX_STREAMS;
+
    if (args) {
       for (UINT i = 0; i < args->NumStrides && i < PIPE_MAX_SO_BUFFERS; ++i)
          so.stride[i] = args->BufferStridesInBytes[i] / 4u;
       unsigned offsets[PIPE_MAX_SO_BUFFERS] = {};
-      for (UINT i = 0; i < args->NumEntries && so.num_outputs < PIPE_MAX_SO_OUTPUTS; ++i) {
+      for (UINT i = 0; i < args->NumEntries && so.num_outputs < ARRAY_SIZE(so.output); ++i) {
          const D3D12DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY &e = args->pOutputStreamDecl[i];
-         if (e.OutputSlot >= PIPE_MAX_SO_BUFFERS)
+         if (e.OutputSlot >= PIPE_MAX_SO_BUFFERS || e.Stream >= D3D10UMD_MAX_STREAMS ||
+             (e.RegisterIndex != ~0u && e.RegisterIndex >= D3D10UMD_MAX_STREAM_REGISTERS))
             continue;
          unsigned start = 0;
          unsigned count = 0;
@@ -583,7 +625,10 @@ sgd12_create_gs_so(D3D12DDI_HDEVICE handle,
          offsets[e.OutputSlot] += count;
       }
    }
-   sgd12_compile_shader(device, MESA_SHADER_GEOMETRY, args ? &args->CreateShader : NULL, &so, shader_handle);
+   sgd12_compile_shader(device, MESA_SHADER_GEOMETRY, args ? &args->CreateShader : NULL, &so,
+                        rasterized ? args->RasterizedStream : 0, shader_handle);
+   static_cast<struct sgd12_shader *>(shader_handle.pDrvPrivate)->no_rasterized_stream =
+      args && args->RasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM;
 }
 
 static void
@@ -691,19 +736,24 @@ sgd12_queue_get_shader_cso(struct sgd12_queue *queue, struct sgd12_shader *shade
    return cso;
 }
 
-static VOID APIENTRY
-sgd12_destroy_shader(D3D12DDI_HDEVICE handle, D3D12DDI_HSHADER shader_handle)
+static void
+sgd12_release_shader(struct sgd12_device *device, struct sgd12_shader *shader)
 {
-   struct sgd12_device *device = sgd12_device_from(handle);
-   if (!shader_handle.pDrvPrivate)
-      return;
-   struct sgd12_shader *shader = static_cast<struct sgd12_shader *>(shader_handle.pDrvPrivate);
    if (shader->id)
       sgd12_retire_shader(device, shader->id);
    if (shader->nir) {
       ralloc_free(shader->nir);
       shader->nir = NULL;
    }
+}
+
+static VOID APIENTRY
+sgd12_destroy_shader(D3D12DDI_HDEVICE handle, D3D12DDI_HSHADER shader_handle)
+{
+   if (!shader_handle.pDrvPrivate)
+      return;
+   struct sgd12_shader *shader = static_cast<struct sgd12_shader *>(shader_handle.pDrvPrivate);
+   sgd12_release_shader(sgd12_device_from(handle), shader);
    shader->~sgd12_shader();
 }
 
@@ -814,6 +864,10 @@ sgd12_create_blend(D3D12DDI_HDEVICE handle, const D3D12DDI_BLEND_DESC_0010 *desc
       rt.alpha_func = sgd12_blend_op(src.BlendOpAlpha);
       rt.alpha_src_factor = sgd12_blend_alpha_factor(src.SrcBlendAlpha);
       rt.alpha_dst_factor = sgd12_blend_alpha_factor(src.DestBlendAlpha);
+      if (rt.rgb_func == PIPE_BLEND_MIN || rt.rgb_func == PIPE_BLEND_MAX)
+         rt.rgb_src_factor = rt.rgb_dst_factor = PIPE_BLENDFACTOR_ONE;
+      if (rt.alpha_func == PIPE_BLEND_MIN || rt.alpha_func == PIPE_BLEND_MAX)
+         rt.alpha_src_factor = rt.alpha_dst_factor = PIPE_BLENDFACTOR_ONE;
       rt.colormask = src.RenderTargetWriteMask & 0xfu;
    }
 }
@@ -928,8 +982,12 @@ sgd12_create_rast(D3D12DDI_HDEVICE handle, const D3D12DDI_RASTERIZER_DESC_0102 *
    rs->state.flatshade_first = 1;
    rs->state.scissor = 1;
    rs->state.line_width = 1.0f;
+   rs->state.line_whole_pixels = 1;
    rs->state.point_size = 1.0f;
    rs->state.point_quad_rasterization = 1;
+   rs->state.point_line_tri_clip = 1;
+   rs->state.depth_clamp = 1;
+   rs->state.offset_units_exact = 1;
    if (!desc)
       return;
    const unsigned fill = desc->FillMode == D3D12DDI_FILL_MODE_WIREFRAME ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
@@ -943,12 +1001,17 @@ sgd12_create_rast(D3D12DDI_HDEVICE handle, const D3D12DDI_RASTERIZER_DESC_0102 *
    rs->state.front_ccw = desc->FrontCounterClockwise ? 1 : 0;
    rs->state.depth_clip_near = desc->DepthClipEnable ? 1 : 0;
    rs->state.depth_clip_far = desc->DepthClipEnable ? 1 : 0;
-   rs->state.offset_tri = (desc->DepthBias != 0 || desc->SlopeScaledDepthBias != 0.0f) ? 1 : 0;
+   rs->state.offset_point = rs->state.offset_line = rs->state.offset_tri =
+      (desc->DepthBias != 0 || desc->SlopeScaledDepthBias != 0.0f) ? 1 : 0;
    rs->state.offset_units = (float)desc->DepthBias;
    rs->state.offset_scale = desc->SlopeScaledDepthBias;
    rs->state.offset_clamp = desc->DepthBiasClamp;
-   rs->state.multisample = desc->MultisampleEnable ? 1 : 0;
-   rs->state.line_smooth = desc->AntialiasedLineEnable ? 1 : 0;
+   /* This only chooses the kind of line. */
+   rs->state.line_rectangular = desc->MultisampleEnable ? 1 : 0;
+   rs->state.line_whole_pixels = !rs->state.line_rectangular;
+   rs->state.line_width = rs->state.line_rectangular ? 1.4f : 1.0f;
+   rs->state.line_smooth = desc->AntialiasedLineEnable && !desc->MultisampleEnable ? 1 : 0;
+   rs->forced_samples = (uint8_t)desc->ForcedSampleCount;
 }
 
 static VOID APIENTRY
@@ -985,6 +1048,58 @@ sgd12_destroy_layout(D3D12DDI_HDEVICE handle, D3D12DDI_HELEMENTLAYOUT layout)
       static_cast<struct sgd12_element_layout *>(layout.pDrvPrivate)->~sgd12_element_layout();
 }
 
+static void
+sgd12_release_variant(struct sgd12_device *device, struct sgd12_pipeline_state *pso)
+{
+   if (!pso->variant)
+      return;
+   sgd12_release_shader(device, pso->variant);
+   delete pso->variant;
+   pso->variant = NULL;
+}
+
+/* A domain shader tessellates as its hull shader declares, and a geometry shader
+ * without code captures the output of the stage before it. */
+static HRESULT
+sgd12_create_variant(struct sgd12_device *device, struct sgd12_pipeline_state *pso)
+{
+   const struct sgd12_shader *hull = pso->shaders[MESA_SHADER_TESS_CTRL];
+   const struct sgd12_shader *capture = pso->shaders[MESA_SHADER_GEOMETRY];
+   const mesa_shader_stage stage = pso->shaders[MESA_SHADER_TESS_EVAL] ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
+   const struct sgd12_shader *source = pso->shaders[stage];
+
+   if (capture) {
+      pso->rasterizer_discard = capture->no_rasterized_stream;
+      pso->rasterized_stream = capture->rasterized_stream;
+   }
+   if (capture && !capture->passthrough)
+      capture = NULL;
+   if (!capture && stage != MESA_SHADER_TESS_EVAL)
+      return S_OK;
+   if (!source || !source->nir || (stage == MESA_SHADER_TESS_EVAL && !hull))
+      return E_INVALIDARG;
+
+   struct sgd12_shader *variant = new (std::nothrow) sgd12_shader(*source);
+   if (!variant)
+      return E_OUTOFMEMORY;
+   variant->id = (uint64_t)InterlockedIncrement64(&device->next_shader_id);
+   variant->nir = nir_shader_clone(NULL, source->nir);
+   pso->variant = variant;
+   if (!variant->nir)
+      return E_OUTOFMEMORY;
+   if (stage == MESA_SHADER_TESS_EVAL)
+      ShaderNIRSetTessellationModes(variant->nir, hull->tess_output_prim, hull->tess_partitioning);
+   if (capture) {
+      variant->so_info = capture->so_info;
+      variant->has_so = true;
+      if (!sgd12_resolve_stream_output(variant))
+         return E_INVALIDARG;
+      pso->shaders[MESA_SHADER_GEOMETRY] = NULL;
+   }
+   pso->shaders[stage] = variant;
+   return S_OK;
+}
+
 static SIZE_T APIENTRY
 sgd12_calc_pso_size(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args)
 {
@@ -997,7 +1112,7 @@ static HRESULT APIENTRY
 sgd12_create_pso(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
                  D3D12DDI_HPIPELINESTATE out, D3D12DDI_HRTPIPELINESTATE rt)
 {
-   (void)handle;
+   struct sgd12_device *device = sgd12_device_from(handle);
    (void)rt;
    if (!args || !out.pDrvPrivate)
       return E_INVALIDARG;
@@ -1015,12 +1130,18 @@ sgd12_create_pso(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_PIPELINE_STAT
          return E_INVALIDARG;
       }
    }
+   const HRESULT hr = sgd12_create_variant(device, pso);
+   if (FAILED(hr)) {
+      sgd12_release_variant(device, pso);
+      pso->~sgd12_pipeline_state();
+      return hr;
+   }
    pso->root_signature = static_cast<struct sgd12_root_signature *>(args->hRootSignature.pDrvPrivate);
    pso->blend = static_cast<struct sgd12_blend_state *>(args->hBlendState.pDrvPrivate);
    pso->depth_stencil = static_cast<struct sgd12_depth_stencil_state *>(args->hDepthStencilState.pDrvPrivate);
    pso->rasterizer = static_cast<struct sgd12_rasterizer_state *>(args->hRasterizerState.pDrvPrivate);
    pso->layout = static_cast<struct sgd12_element_layout *>(args->hElementLayout.pDrvPrivate);
-   pso->sample_mask = args->SampleMask ? args->SampleMask : ~0u;
+   pso->sample_mask = args->SampleMask;
    pso->strip_cut = args->IBStripCutValue;
    pso->compute = pso->shaders[MESA_SHADER_COMPUTE] != NULL;
    return S_OK;
@@ -1029,9 +1150,11 @@ sgd12_create_pso(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_PIPELINE_STAT
 static VOID APIENTRY
 sgd12_destroy_pso(D3D12DDI_HDEVICE handle, D3D12DDI_HPIPELINESTATE state)
 {
-   (void)handle;
-   if (state.pDrvPrivate)
-      static_cast<struct sgd12_pipeline_state *>(state.pDrvPrivate)->~sgd12_pipeline_state();
+   if (!state.pDrvPrivate)
+      return;
+   struct sgd12_pipeline_state *pso = static_cast<struct sgd12_pipeline_state *>(state.pDrvPrivate);
+   sgd12_release_variant(sgd12_device_from(handle), pso);
+   pso->~sgd12_pipeline_state();
 }
 
 static SIZE_T APIENTRY

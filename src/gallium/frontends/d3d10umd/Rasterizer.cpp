@@ -125,7 +125,7 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
    unsigned fb_height = pDevice->fb.height;
    if (UpdateFramebufferSize(pDevice) &&
        (pDevice->fb.width != fb_width || pDevice->fb.height != fb_height)) {
-      pipe->set_framebuffer_state(pipe, &pDevice->fb);
+      BindFramebuffer(pDevice);
    }
 }
 
@@ -257,13 +257,14 @@ CreateRasterizerState(
    state.fill_front = translate_fill_mode(pRasterizerDesc->FillMode);
    state.fill_back = state.fill_front;
    state.scissor = 1;
-   state.line_smooth = (pRasterizerDesc->AntialiasedLineEnable ? 1 : 0);
+   state.line_smooth = (pRasterizerDesc->AntialiasedLineEnable && !pRasterizerDesc->MultisampleEnable ? 1 : 0);
    state.offset_units = (float)pRasterizerDesc->DepthBias;
    state.offset_scale = pRasterizerDesc->SlopeScaledDepthBias;
    state.offset_clamp = pRasterizerDesc->DepthBiasClamp;
    state.offset_point = state.offset_line = state.offset_tri =
       pRasterizerDesc->DepthBias != 0 ||
       pRasterizerDesc->SlopeScaledDepthBias != 0.0f;
+   state.offset_units_exact = 1;
    state.multisample = 0;
    state.half_pixel_center = 1;
    state.bottom_edge_rule = 0;
@@ -276,11 +277,14 @@ CreateRasterizerState(
    state.point_size = 1.0f;
    state.point_line_tri_clip = 1;
 
-   state.line_width = 1.0f;
-   state.line_rectangular = 0;
+   /* This only chooses the kind of line. */
+   state.line_rectangular = pRasterizerDesc->MultisampleEnable ? 1 : 0;
+   state.line_whole_pixels = !state.line_rectangular;
+   state.line_width = state.line_rectangular ? 1.4f : 1.0f;
 
    pRasterizerState->state = state;
    pRasterizerState->user_scissor = pRasterizerDesc->ScissorEnable != 0;
+   pRasterizerState->forced_samples = 0;
    memset(pRasterizerState->variants, 0, sizeof pRasterizerState->variants);
    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
 }
@@ -308,13 +312,9 @@ DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,                     // IN
    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
 
    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
-   for (unsigned m = 0; m < 2; ++m) {
-      for (unsigned i = 0; i < 2; ++i) {
-         for (unsigned j = 0; j <= PIPE_MAX_CLIP_PLANES; ++j) {
-            if (pRasterizerState->variants[m][i][j])
-               pipe->delete_rasterizer_state(pipe, pRasterizerState->variants[m][i][j]);
-         }
-      }
+   for (unsigned i = 0; i < sizeof(pRasterizerState->variants) / sizeof(void *); ++i) {
+      if ((&pRasterizerState->variants[0][0][0][0])[i])
+         pipe->delete_rasterizer_state(pipe, (&pRasterizerState->variants[0][0][0][0])[i]);
    }
 }
 
@@ -359,6 +359,7 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
          default_state.point_size = 1.0f;
          default_state.point_line_tri_clip = 1;
          default_state.line_width = 1.0f;
+         default_state.line_whole_pixels = 1;
 
          pDevice->default_rasterizer_desc = default_state;
          pDevice->default_rasterizer_state =

@@ -73,6 +73,14 @@ llvmpipe_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
    }
 
+   const bool whole_pixel_lines = lp->rasterizer && lp->rasterizer->multisample &&
+                                  lp->rasterizer->line_whole_pixels &&
+                                  draw_rasterizes_lines(draw, info->mode);
+   if (lp->whole_pixel_lines != whole_pixel_lines) {
+      lp->whole_pixel_lines = whole_pixel_lines;
+      lp->dirty |= LP_NEW_RASTERIZER;
+   }
+
    if (lp->dirty)
       llvmpipe_update_derived(lp);
 
@@ -88,7 +96,8 @@ llvmpipe_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             continue;
          }
          buf = llvmpipe_resource_data(lp->vertex_buffer[i].buffer.resource);
-         size = lp->vertex_buffer[i].buffer.resource->width0;
+         size = MIN2(lp->vertex_buffer[i].buffer.resource->width0,
+                     lp->vertex_buffer_end[i]);
       }
       draw_set_mapped_vertex_buffer(draw, i, buf, size);
    }
@@ -101,6 +110,7 @@ llvmpipe_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          mapped_indices = llvmpipe_resource_data(info->index.resource);
          available_space = info->index.resource->width0;
       }
+      available_space = MIN2(available_space, lp->index_buffer_end);
       draw_set_indexes(draw,
                        (uint8_t *) mapped_indices,
                        info->index_size, available_space);

@@ -56,6 +56,7 @@ util_framebuffer_state_equal(const struct pipe_framebuffer_state *dst,
       return false;
 
    if (dst->samples != src->samples ||
+       dst->forced_samples != src->forced_samples ||
        dst->layers  != src->layers)
       return false;
 
@@ -100,6 +101,7 @@ util_copy_framebuffer_state(struct pipe_framebuffer_state *dst,
       dst->height = src->height;
 
       dst->samples = src->samples;
+      dst->forced_samples = src->forced_samples;
       dst->layers  = src->layers;
 
       for (i = 0; i < src->nr_cbufs; i++) {
@@ -251,6 +253,17 @@ util_framebuffer_get_num_samples(const struct pipe_framebuffer_state *fb)
    }
 
    return MAX2(fb->samples, 1);
+}
+
+
+/**
+ * Return the number of samples the rasterizer tests in each pixel.
+ */
+unsigned
+util_framebuffer_get_raster_samples(const struct pipe_framebuffer_state *fb)
+{
+   return fb->forced_samples ? fb->forced_samples :
+                               util_framebuffer_get_num_samples(fb);
 }
 
 

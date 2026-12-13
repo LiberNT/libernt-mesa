@@ -115,7 +115,8 @@ lp_setup_get_empty_scene(struct lp_setup_context *setup)
    setup->scene->permit_linear_rasterizer = setup->permit_linear_rasterizer;
 
    /* XXX: doing that here is ugly... */
-   setup->scene->fb_max_samples = util_framebuffer_get_num_samples(&setup->fb);
+   setup->scene->fb_max_samples = util_framebuffer_get_raster_samples(&setup->fb);
+   assert(setup->scene->fb_max_samples <= LP_MAX_RASTER_SAMPLES);
    if (setup->scene->fb_max_samples == 1) {
       /* Multisample rasterization of a single-sample target samples the pixel center. */
       setup->scene->fixed_sample_pos[0][0] = FIXED_ONE / 2;
@@ -143,6 +144,11 @@ lp_setup_get_empty_scene(struct lp_setup_context *setup)
             setup->scene->fixed_sample_pos[i][0] = util_iround(lp_sample_pos_8x[i][0] * FIXED_ONE);
             setup->scene->fixed_sample_pos[i][1] = util_iround(lp_sample_pos_8x[i][1] * FIXED_ONE);
          }
+      }
+   } else if (setup->scene->fb_max_samples == 16) {
+      for (unsigned i = 0; i < 16; i++) {
+         setup->scene->fixed_sample_pos[i][0] = util_iround(lp_sample_pos_16x[i][0] * FIXED_ONE);
+         setup->scene->fixed_sample_pos[i][1] = util_iround(lp_sample_pos_16x[i][1] * FIXED_ONE);
       }
    }
 
@@ -622,6 +628,9 @@ lp_setup_clear(struct lp_setup_context *setup,
 }
 
 
+static void
+update_raster_offset(struct lp_setup_context *setup);
+
 void
 lp_setup_bind_rasterizer(struct lp_setup_context *setup,
                          const struct pipe_rasterizer_state *rast)
@@ -651,6 +660,7 @@ lp_setup_bind_rasterizer(struct lp_setup_context *setup,
    setup->point_line_tri_clip = rast->point_line_tri_clip;
    setup->point_size_per_vertex = rast->point_size_per_vertex;
    setup->legacy_points = !rast->point_quad_rasterization && !setup->multisample;
+   update_raster_offset(setup);
 }
 
 
@@ -833,6 +843,26 @@ lp_setup_set_sample_mask(struct lp_setup_context *setup,
       setup->fs.current.jit_context.sample_mask = sample_mask;
       setup->dirty |= LP_SETUP_NEW_FS;
    }
+}
+
+
+/**
+ * Where primitives are tested for coverage: at the pixel centre, for all
+ * samples at once, or at each sample.
+ */
+static void
+update_raster_offset(struct lp_setup_context *setup)
+{
+   setup->sample_coverage = setup->multisample && !setup->whole_pixels;
+   setup->raster_offset = setup->whole_pixels && setup->multisample ? 0.5f : setup->pixel_offset;
+}
+
+
+void
+lp_setup_set_whole_pixels(struct lp_setup_context *setup, bool whole_pixels)
+{
+   setup->whole_pixels = whole_pixels;
+   update_raster_offset(setup);
 }
 
 

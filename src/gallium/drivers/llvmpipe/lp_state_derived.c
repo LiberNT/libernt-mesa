@@ -227,7 +227,8 @@ static void
 check_linear_rasterizer(struct llvmpipe_context *lp)
 {
    const bool valid_cb_format =
-      (lp->framebuffer.nr_cbufs == 1 && lp->framebuffer.cbufs[0].texture &&
+      (!lp->framebuffer.forced_samples &&
+       lp->framebuffer.nr_cbufs == 1 && lp->framebuffer.cbufs[0].texture &&
        util_res_sample_count(lp->framebuffer.cbufs[0].texture) == 1 &&
        lp->framebuffer.cbufs[0].texture->target == PIPE_TEXTURE_2D &&
        (lp->framebuffer.cbufs[0].format == PIPE_FORMAT_B8G8R8A8_UNORM ||
@@ -346,6 +347,7 @@ llvmpipe_update_derived(struct llvmpipe_context *llvmpipe)
       bool discard =
          llvmpipe->rasterizer ? llvmpipe->rasterizer->rasterizer_discard : false;
       lp_setup_set_rasterizer_discard(llvmpipe->setup, discard);
+      lp_setup_set_whole_pixels(llvmpipe->setup, llvmpipe->whole_pixel_lines);
    }
 
    if (llvmpipe->dirty & (LP_NEW_FS |

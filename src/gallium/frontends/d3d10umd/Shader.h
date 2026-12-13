@@ -46,8 +46,11 @@ void
 DeleteEmptyShader(Device *pDevice,
                   mesa_shader_stage processor, void *handle);
 
+void
+ScanShaderOutputs(Shader *pShader);
+
 unsigned
-ShaderFindOutputMapping(Shader *shader, unsigned registerIndex);
+ShaderFindOutputMapping(Shader *shader, unsigned stream, unsigned registerIndex);
 
 SIZE_T APIENTRY
 CalcPrivateShaderSize(D3D10DDI_HDEVICE hDevice,
@@ -118,7 +121,16 @@ void CreateGeometryShaderWithStreamOutputStrides(
    UINT NumStrides,
    D3D10DDI_HSHADER hShader,
    D3D10DDI_HRTSHADER hRTShader,
-   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures);
+   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+   const UINT *pEntryStreams,
+   const struct shader_streams *pStreams);
+
+void CreateGeometryShaderStreams(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+   const struct shader_streams *pStreams);
 
 void APIENTRY CreateGeometryShaderWithStreamOutput(
    D3D10DDI_HDEVICE hDevice,
@@ -278,6 +290,12 @@ void APIENTRY ClearUnorderedAccessViewFloat(
    D3D10DDI_HDEVICE hDevice,
    D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
    const FLOAT Values[4]);
+void ClearUnorderedAccessViewRects(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   const FLOAT Values[4],
+   const D3D10_DDI_RECT *pRects,
+   UINT NumRects);
 void APIENTRY CsSetUnorderedAccessViews(
    D3D10DDI_HDEVICE hDevice,
    UINT StartSlot,
@@ -290,13 +308,17 @@ void APIENTRY CopyStructureCount(
    UINT DstAlignedByteOffset,
    D3D11DDI_HUNORDEREDACCESSVIEW hSrcView);
 
-void SetPsUnorderedAccessViews(
+void MarkUnorderedAccessViewsDirty(Device *pDevice, bool compute);
+void SetGraphicsUnorderedAccessViews(
    Device *pDevice,
    UINT StartSlot,
    UINT NumViews,
    const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
    const UINT *pUAVInitialCounts);
-void ResolveStageUnorderedAccessViews(Device *pDevice, mesa_shader_stage stage);
+void ResolveUnorderedAccessViews(Device *pDevice, mesa_shader_stage stage, const Shader *pShader);
+void BindStreamOutputTargets(Device *pDevice, unsigned count, const unsigned *offsets);
 void ResolveDomainShaderVariant(Device *pDevice);
+void *GetStreamOutputVariant(Device *pDevice, Shader *pShader, unsigned prim, unsigned partitioning);
+void DeleteStreamOutputVariant(Device *pDevice);
 
 #endif   /* SHADER_H */

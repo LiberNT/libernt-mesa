@@ -212,20 +212,19 @@ lp_mem_type_from_format_desc(const struct util_format_description *format_desc,
  * quad arguments with fs length 8.
  *
  * \param first_quad  which quad(s) of the quad group to test, in [0,3]
- * \param mask_input  bitwise mask for the whole 4x4 stamp
+ * \param mask_inputs  bitwise masks for the whole 4x4 stamp
  */
 static LLVMValueRef
 generate_quad_mask(struct gallivm_state *gallivm,
                    struct lp_type fs_type,
                    unsigned first_quad,
                    unsigned sample,
-                   LLVMValueRef mask_input,  /* int64, samples 0..3 */
-                   LLVMValueRef mask_input1) /* int64, samples 4..7 */
+                   const LLVMValueRef *mask_inputs) /* int64, 4 samples each */
 {
    LLVMBuilderRef builder = gallivm->builder;
    LLVMTypeRef i32t = LLVMInt32TypeInContext(gallivm->context);
    LLVMValueRef bits[16];
-   LLVMValueRef mask, bits_vec;
+   LLVMValueRef mask, bits_vec, mask_input;
 
    /*
     * XXX: We'll need a different path for 16 x u8
@@ -258,7 +257,7 @@ generate_quad_mask(struct gallivm_state *gallivm,
       shift = 0;
    }
 
-   mask_input = LLVMBuildLShr(builder, sample < 4 ? mask_input : mask_input1,
+   mask_input = LLVMBuildLShr(builder, mask_inputs[sample / 4],
                               lp_build_const_int64(gallivm, 16 * (sample % 4)), "");
    mask_input = LLVMBuildTrunc(builder, mask_input, i32t, "");
    mask_input = LLVMBuildAnd(builder, mask_input,
@@ -462,7 +461,7 @@ lp_build_sample_alpha_to_coverage(struct gallivm_state *gallivm,
    lp_build_context_init(&bld, gallivm, type);
    for (unsigned s = 0; s < coverage_samples; s++) {
       LLVMValueRef alpha_ref_value = lp_build_const_vec(gallivm, type, step * s);
-      LLVMValueRef test = lp_build_cmp(&bld, PIPE_FUNC_GREATER, alpha, alpha_ref_value);
+      LLVMValueRef test = lp_build_cmp_ordered(&bld, PIPE_FUNC_GREATER, alpha, alpha_ref_value);
 
       LLVMValueRef s_mask_idx = LLVMBuildMul(builder, lp_build_const_int32(gallivm, s), num_loop, "");
       s_mask_idx = LLVMBuildAdd(builder, s_mask_idx, loop_counter, "");
@@ -495,8 +494,8 @@ lp_build_sample_alpha_to_coverage_per_sample(struct gallivm_state *gallivm,
                                                 lp_build_const_float(gallivm, step),
                                                 LLVMBuildBitCast(builder, sample_loop_counter, bld.elem_type, ""),
                                                 "");
-   LLVMValueRef test = lp_build_cmp(&bld, PIPE_FUNC_GREATER,
-                                    alpha, lp_build_broadcast_scalar(&bld, alpha_ref_value));
+   LLVMValueRef test = lp_build_cmp_ordered(&bld, PIPE_FUNC_GREATER,
+                                            alpha, lp_build_broadcast_scalar(&bld, alpha_ref_value));
    LLVMValueRef s_mask_idx = LLVMBuildMul(builder, sample_loop_counter, num_loop, "");
    s_mask_idx = LLVMBuildAdd(builder, s_mask_idx, loop_counter, "");
    LLVMValueRef s_mask_ptr = LLVMBuildGEP2(builder, coverage_mask_type,
@@ -706,6 +705,29 @@ fs_fb_fetch(const struct lp_build_fs_iface *iface,
 }
 
 /**
+ * ~0 in every channel when the sample mask enables one of the target samples.
+ */
+static LLVMValueRef
+lp_build_forced_target_mask(struct gallivm_state *gallivm,
+                            LLVMTypeRef int_vec_type,
+                            LLVMTypeRef context_type,
+                            LLVMValueRef context_ptr,
+                            unsigned samples)
+{
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMTypeRef int32_type = LLVMInt32TypeInContext(gallivm->context);
+   LLVMValueRef enabled =
+      LLVMBuildLoad2(builder, int32_type,
+                     lp_jit_context_sample_mask(gallivm, context_type, context_ptr), "");
+
+   enabled = LLVMBuildAnd(builder, enabled, lp_build_const_int32(gallivm, samples), "");
+   enabled = LLVMBuildICmp(builder, LLVMIntNE, enabled, lp_build_const_int32(gallivm, 0), "");
+   enabled = LLVMBuildSExt(builder, enabled, int32_type, "");
+   return lp_build_broadcast(gallivm, int_vec_type, enabled);
+}
+
+
+/**
  * Generate the fragment shader, depth/stencil test, and alpha tests.
  */
 static void
@@ -735,7 +757,8 @@ generate_fs_loop(struct gallivm_state *gallivm,
                  LLVMValueRef color_sample_stride_ptr,
                  LLVMValueRef facing,
                  LLVMTypeRef thread_data_type,
-                 LLVMValueRef thread_data_ptr)
+                 LLVMValueRef thread_data_ptr,
+                 LLVMValueRef forced_out_mask)
 {
    struct lp_type int_type = lp_int_type(type);
    LLVMValueRef mask_ptr = NULL, mask_val = NULL;
@@ -1093,15 +1116,24 @@ generate_fs_loop(struct gallivm_state *gallivm,
       s_mask_ptr = LLVMBuildGEP2(builder, mask_type, mask_store, &s_mask_idx, 1, "");
       s_mask = LLVMBuildLoad2(builder, mask_type, s_mask_ptr, "");
       lp_build_mask_force(&mask, s_mask);
-      lp_build_interp_soa_update_pos_dyn(interp, gallivm, loop_state.counter, sample_loop_state.counter);
+      lp_build_interp_soa_update_pos_dyn(interp, gallivm, loop_state.counter,
+                                         nir->info.fs.frag_coord_at_center ? NULL : sample_loop_state.counter);
       system_values.sample_id = sample_loop_state.counter;
-      system_values.sample_mask_in = LLVMBuildAnd(builder, system_values.sample_mask_in,
-                                                  lp_build_broadcast(gallivm, int_vec_type,
-                                                                     LLVMBuildShl(builder, lp_build_const_int32(gallivm, 1), sample_loop_state.counter, "")), "");
+      if (!nir->info.fs.sample_mask_in_all_samples)
+         system_values.sample_mask_in = LLVMBuildAnd(builder, system_values.sample_mask_in,
+                                                     lp_build_broadcast(gallivm, int_vec_type,
+                                                                        LLVMBuildShl(builder, lp_build_const_int32(gallivm, 1), sample_loop_state.counter, "")), "");
    } else {
       system_values.sample_id = lp_build_const_int32(gallivm, 0);
 
    }
+   /* Forced samples do not count: this is the number of the attachments. */
+   unsigned target_samples = key->nr_cbufs || key->zsbuf_format != PIPE_FORMAT_NONE || key->forced_samples ? 1 : key->coverage_samples;
+   for (unsigned i = 0; i < key->nr_cbufs; i++)
+      target_samples = MAX2(target_samples, key->cbuf_nr_samples[i]);
+   if (key->zsbuf_format != PIPE_FORMAT_NONE)
+      target_samples = MAX2(target_samples, key->zsbuf_nr_samples);
+   system_values.rasterization_samples = lp_build_const_int32(gallivm, target_samples);
    system_values.sample_pos = sample_pos_array;
    system_values.sample_pos_type = sample_pos_type;
 
@@ -1194,7 +1226,7 @@ generate_fs_loop(struct gallivm_state *gallivm,
                                                       interp->pos, alpha);
          }
 
-         if (!key->multisample) {
+         if (!key->multisample || key->forced_samples) {
             lp_build_alpha_to_coverage(gallivm, type,
                                        &mask, alpha,
                                        key->blend.alpha_to_coverage_dither,
@@ -1243,7 +1275,7 @@ generate_fs_loop(struct gallivm_state *gallivm,
       assert(smaski >= 0);
       output_smask = LLVMBuildLoad2(builder, vec_type, outputs[smaski][0], "smask");
       output_smask = LLVMBuildBitCast(builder, output_smask, smask_bld.vec_type, "");
-      if (!key->multisample && key->no_ms_sample_mask_out) {
+      if (!key->multisample && key->no_ms_sample_mask_out && !key->forced_samples) {
          output_smask = lp_build_and(&smask_bld, output_smask, smask_bld.one);
          output_smask = lp_build_cmp(&smask_bld, PIPE_FUNC_NOTEQUAL, output_smask, smask_bld.zero);
          lp_build_mask_update(&mask, output_smask);
@@ -1258,6 +1290,8 @@ generate_fs_loop(struct gallivm_state *gallivm,
       }
 
       LLVMBuildStore(builder, output_smask, out_sample_mask_storage);
+      if (key->forced_samples)
+         lp_build_pointer_set(builder, forced_out_mask, loop_state.counter, output_smask);
    }
 
    if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) {
@@ -1341,6 +1375,7 @@ generate_fs_loop(struct gallivm_state *gallivm,
       /* if the shader writes sample mask use that,
        * but only if this isn't genuine early-depth to avoid breaking occlusion query */
       if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK) &&
+          !key->forced_samples &&
           (!(depth_mode & EARLY_DEPTH_TEST) || (depth_mode & (EARLY_DEPTH_TEST_INFERRED)))) {
          LLVMValueRef out_smask_idx = LLVMBuildShl(builder, lp_build_const_int32(gallivm, 1), sample_loop_state.counter, "");
          out_smask_idx = lp_build_broadcast(gallivm, int_vec_type, out_smask_idx);
@@ -1448,14 +1483,22 @@ generate_fs_loop(struct gallivm_state *gallivm,
       LLVMValueRef counter = lp_jit_thread_data_vis_counter(gallivm, thread_data_type, thread_data_ptr);
       lp_build_name(counter, "counter");
 
-      lp_build_occlusion_count(gallivm, type,
-                               key->multisample ? s_mask : lp_build_mask_value(&mask), counter);
+      LLVMValueRef passed = key->multisample ? s_mask : lp_build_mask_value(&mask);
+      if (key->forced_samples) {
+         unsigned target_samples = 1;
+         for (unsigned cbuf = 0; cbuf < key->nr_cbufs; cbuf++)
+            target_samples = MAX2(target_samples, key->cbuf_nr_samples[cbuf]);
+         LLVMValueRef enabled = lp_build_forced_target_mask(gallivm, int_vec_type, context_type, context_ptr,
+                                                            BITFIELD_MASK(target_samples));
+         passed = LLVMBuildAnd(builder, passed, enabled, "");
+      }
+      lp_build_occlusion_count(gallivm, type, passed, counter);
    }
 
    /* if this is genuine early-depth in the shader, write samplemask now
     * after occlusion count has been updated
     */
-   if (key->multisample &&
+   if (key->multisample && !key->forced_samples &&
        nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK) &&
        (depth_mode & (EARLY_DEPTH_TEST_INFERRED | EARLY_DEPTH_TEST)) == EARLY_DEPTH_TEST) {
       /* if the shader writes sample mask use that */
@@ -3199,13 +3242,13 @@ generate_fragment(struct llvmpipe_context *lp,
    LLVMValueRef depth_ptr;
    LLVMValueRef depth_stride;
    LLVMValueRef depth_sample_stride;
-   LLVMValueRef mask_input0;
-   LLVMValueRef mask_input1;
+   LLVMValueRef mask_inputs[LP_RASTER_MASKS] = { NULL };
+   LLVMValueRef forced_out_mask = NULL;
    LLVMValueRef thread_data_ptr;
    LLVMBasicBlockRef block;
    LLVMBuilderRef builder;
    struct lp_build_interp_soa_context interp;
-   LLVMValueRef fs_mask[(16 / 4) * LP_MAX_SAMPLES];
+   LLVMValueRef fs_mask[(16 / 4) * LP_MAX_RASTER_SAMPLES];
    LLVMValueRef fs_out_color[LP_MAX_SAMPLES][PIPE_MAX_COLOR_BUFS][TGSI_NUM_CHANNELS][16 / 4];
    LLVMValueRef function;
    LLVMValueRef facing;
@@ -3310,8 +3353,8 @@ generate_fragment(struct llvmpipe_context *lp,
    dady_ptr     = LLVMGetParam(function, 7);
    color_ptr_ptr = LLVMGetParam(function, 8);
    depth_ptr    = LLVMGetParam(function, 9);
-   mask_input0  = LLVMGetParam(function, 10);
-   mask_input1  = LLVMGetParam(function, 11);
+   mask_inputs[0] = LLVMGetParam(function, 10);
+   mask_inputs[1] = LLVMGetParam(function, 11);
    thread_data_ptr  = LLVMGetParam(function, 12);
    stride_ptr   = LLVMGetParam(function, 13);
    depth_stride = LLVMGetParam(function, 14);
@@ -3327,8 +3370,8 @@ generate_fragment(struct llvmpipe_context *lp,
    lp_build_name(dady_ptr, "dady");
    lp_build_name(color_ptr_ptr, "color_ptr_ptr");
    lp_build_name(depth_ptr, "depth");
-   lp_build_name(mask_input0, "mask_input0");
-   lp_build_name(mask_input1, "mask_input1");
+   lp_build_name(mask_inputs[0], "mask_input0");
+   lp_build_name(mask_inputs[1], "mask_input1");
    lp_build_name(thread_data_ptr, "thread_data");
    lp_build_name(stride_ptr, "stride_ptr");
    lp_build_name(depth_stride, "depth_stride");
@@ -3385,7 +3428,14 @@ generate_fragment(struct llvmpipe_context *lp,
       LLVMSetLinkage(glob_sample_pos, LLVMInternalLinkage);
       LLVMValueRef sample_pos_array;
 
-      if (key->multisample && key->coverage_samples == 4) {
+      if (key->whole_pixels) {
+         LLVMValueRef sample_pos_arr[LP_MAX_RASTER_SAMPLES * 2];
+
+         assert(key->coverage_samples <= LP_MAX_RASTER_SAMPLES);
+         for (unsigned i = 0; i < key->coverage_samples * 2; i++)
+            sample_pos_arr[i] = LLVMConstReal(flt_type, 0.5);
+         sample_pos_array = LLVMConstArray(flt_type, sample_pos_arr, key->coverage_samples * 2);
+      } else if (key->multisample && key->coverage_samples == 4) {
          LLVMValueRef sample_pos_arr[8];
          if (key->sample_locations_enabled) {
             for (unsigned i = 0; i < 4; i++) {
@@ -3429,6 +3479,15 @@ generate_fragment(struct llvmpipe_context *lp,
          sample_pos_array =
             LLVMConstArray(LLVMFloatTypeInContext(gallivm->context),
                            sample_pos_arr, 16);
+      } else if (key->multisample && key->coverage_samples == 16) {
+         LLVMValueRef sample_pos_arr[32];
+         for (unsigned i = 0; i < 16; i++) {
+            sample_pos_arr[i * 2] = LLVMConstReal(flt_type, lp_sample_pos_16x[i][0]);
+            sample_pos_arr[i * 2 + 1] = LLVMConstReal(flt_type, lp_sample_pos_16x[i][1]);
+         }
+         sample_pos_array =
+            LLVMConstArray(LLVMFloatTypeInContext(gallivm->context),
+                           sample_pos_arr, 32);
       } else {
          LLVMValueRef sample_pos_arr[2];
          sample_pos_arr[0] = LLVMConstReal(flt_type, 0.5);
@@ -3442,8 +3501,17 @@ generate_fragment(struct llvmpipe_context *lp,
       LLVMValueRef color_store[PIPE_MAX_COLOR_BUFS][TGSI_NUM_CHANNELS];
       bool pixel_center_integer = nir->info.fs.pixel_center_integer;
 
+      if (key->coverage_samples > 8) {
+         LLVMTypeRef int64_type = LLVMInt64TypeInContext(gallivm->context);
+         LLVMValueRef high_mask =
+            lp_jit_thread_data_high_mask(gallivm, jit->jit_thread_data_type, thread_data_ptr);
+         for (unsigned i = 2; i < LP_RASTER_MASKS; i++)
+            mask_inputs[i] = lp_build_array_get2(gallivm, LLVMArrayType(int64_type, LP_RASTER_MASKS - 2),
+                                                 high_mask, lp_build_const_int32(gallivm, i - 2));
+      }
+
       LLVMValueRef smask_val = NULL;
-      if (key->multisample) {
+      if (key->multisample && !key->forced_samples) {
          smask_val =
             LLVMBuildLoad2(builder, int32_type,
                            lp_jit_context_sample_mask(gallivm, jit->jit_context_type, context_ptr),
@@ -3467,17 +3535,19 @@ generate_fragment(struct llvmpipe_context *lp,
                                 "sample_mask_ptr");
                LLVMValueRef s_mask =
                   generate_quad_mask(gallivm, fs_type,
-                                     i * fs_type.length / 4, s, mask_input0, mask_input1);
-               LLVMValueRef smask_bit =
-                  LLVMBuildAnd(builder, smask_val,
-                               lp_build_const_int32(gallivm, (1 << s)), "");
-               LLVMValueRef cmp =
-                  LLVMBuildICmp(builder, LLVMIntNE, smask_bit,
-                                lp_build_const_int32(gallivm, 0), "");
-               smask_bit = LLVMBuildSExt(builder, cmp, int32_type, "");
-               smask_bit = lp_build_broadcast(gallivm, mask_type, smask_bit);
+                                     i * fs_type.length / 4, s, mask_inputs);
+               if (smask_val) {
+                  LLVMValueRef smask_bit =
+                     LLVMBuildAnd(builder, smask_val,
+                                  lp_build_const_int32(gallivm, (1 << s)), "");
+                  LLVMValueRef cmp =
+                     LLVMBuildICmp(builder, LLVMIntNE, smask_bit,
+                                   lp_build_const_int32(gallivm, 0), "");
+                  smask_bit = LLVMBuildSExt(builder, cmp, int32_type, "");
+                  smask_bit = lp_build_broadcast(gallivm, mask_type, smask_bit);
 
-               s_mask = LLVMBuildAnd(builder, s_mask, smask_bit, "");
+                  s_mask = LLVMBuildAnd(builder, s_mask, smask_bit, "");
+               }
                LLVMBuildStore(builder, s_mask, sample_mask_ptr);
             }
          } else {
@@ -3488,7 +3558,7 @@ generate_fragment(struct llvmpipe_context *lp,
 
             if (partial_mask) {
                mask = generate_quad_mask(gallivm, fs_type,
-                                         i * fs_type.length / 4, 0, mask_input0, mask_input1);
+                                         i * fs_type.length / 4, 0, mask_inputs);
             } else {
                mask = lp_build_const_int_vec(gallivm, fs_type, ~0);
             }
@@ -3513,6 +3583,9 @@ generate_fragment(struct llvmpipe_context *lp,
                                builder, fs_type, smask_val,
                                a0_ptr, dadx_ptr, dady_ptr,
                                x, y);
+
+      if (key->forced_samples && (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+         forced_out_mask = lp_build_array_alloca(gallivm, mask_type, num_loop, "forced_out_mask");
 
       generate_fs_loop(gallivm,
                        shader, key,
@@ -3539,7 +3612,8 @@ generate_fragment(struct llvmpipe_context *lp,
                        color_sample_stride_ptr,
                        facing,
                        jit->jit_thread_data_type,
-                       thread_data_ptr);
+                       thread_data_ptr,
+                       forced_out_mask);
 
       LLVMTypeRef fs_vec_type = lp_build_vec_type(gallivm, fs_type);
       for (unsigned i = 0; i < num_fs; i++) {
@@ -3582,6 +3656,20 @@ generate_fragment(struct llvmpipe_context *lp,
    lp_bld_llvm_sampler_soa_destroy(sampler);
    lp_bld_llvm_image_soa_destroy(image);
 
+   /* A forced count covers a pixel with any of its samples, and the sample
+    * masks then pick the target samples that take the one shaded color. */
+   LLVMTypeRef fs_mask_type = lp_build_int_vec_type(gallivm, fs_type);
+   LLVMValueRef forced_out[16 / 4] = { NULL };
+   if (key->forced_samples) {
+      for (unsigned i = 0; i < num_fs; i++) {
+         for (unsigned s = 1; s < key->coverage_samples; s++)
+            fs_mask[i] = LLVMBuildOr(builder, fs_mask[i], fs_mask[s * num_fs + i], "");
+         if (forced_out_mask)
+            forced_out[i] = lp_build_pointer_get2(builder, fs_mask_type, forced_out_mask,
+                                                  lp_build_const_int32(gallivm, i));
+      }
+   }
+
    /* Loop over color outputs / color buffers to do blending */
    for (unsigned cbuf = 0; cbuf < key->nr_cbufs; cbuf++) {
       if (key->cbuf_format[cbuf] != PIPE_FORMAT_NONE &&
@@ -3616,7 +3704,22 @@ generate_fragment(struct llvmpipe_context *lp,
                                                          &index, 1, ""), "");
 
          for (unsigned s = 0; s < key->cbuf_nr_samples[cbuf]; s++) {
-            unsigned mask_idx = num_fs * (key->multisample ? s : 0);
+            unsigned mask_idx = num_fs * (key->multisample && !key->forced_samples ? s : 0);
+            LLVMValueRef forced_mask[16 / 4];
+            if (key->forced_samples) {
+               LLVMValueRef enabled = lp_build_forced_target_mask(gallivm, fs_mask_type, jit->jit_context_type,
+                                                                  context_ptr, BITFIELD_BIT(s));
+               for (unsigned i = 0; i < num_fs; i++) {
+                  forced_mask[i] = LLVMBuildAnd(builder, fs_mask[i], enabled, "");
+                  if (forced_out[i]) {
+                     LLVMValueRef bit = LLVMBuildAnd(builder, forced_out[i],
+                                                     lp_build_const_int_vec(gallivm, fs_type, BITFIELD_BIT(s)), "");
+                     bit = LLVMBuildICmp(builder, LLVMIntNE, bit, LLVMConstNull(fs_mask_type), "");
+                     forced_mask[i] = LLVMBuildAnd(builder, forced_mask[i],
+                                                   LLVMBuildSExt(builder, bit, fs_mask_type, ""), "");
+                  }
+               }
+            }
             unsigned out_idx = key->min_samples == 1 ? 0 : s;
             LLVMValueRef out_ptr = color_ptr;
 
@@ -3633,7 +3736,8 @@ generate_fragment(struct llvmpipe_context *lp,
 
             generate_unswizzled_blend(gallivm, cbuf, variant,
                                       key->cbuf_format[cbuf],
-                                      num_fs, fs_type, &fs_mask[mask_idx],
+                                      num_fs, fs_type,
+                                      key->forced_samples ? forced_mask : &fs_mask[mask_idx],
                                       fs_out_color[out_idx],
                                       jit->jit_context_type,
                                       context_ptr, blend_vec_type, out_ptr, stride,
@@ -3664,6 +3768,7 @@ dump_fs_variant_key(struct lp_fragment_shader_variant_key *key)
 
    if (key->multisample) {
       debug_printf("multisample = 1\n");
+      debug_printf("whole_pixels = %u\n", key->whole_pixels);
       debug_printf("coverage samples = %d\n", key->coverage_samples);
       debug_printf("min samples = %d\n", key->min_samples);
    }
@@ -3889,6 +3994,7 @@ generate_variant(struct llvmpipe_context *lp,
          !key->stencil[0].enabled &&
          !key->alpha.enabled &&
          !key->multisample &&
+         !key->forced_samples &&
          !key->blend.alpha_to_coverage &&
          !key->depth.enabled &&
          !key->depth.depth_bounds_test &&
@@ -3961,6 +4067,7 @@ generate_variant(struct llvmpipe_context *lp,
     */
    const bool linear_pipeline =
          !key->stencil[0].enabled &&
+         !key->forced_samples &&
          !key->depth.enabled &&
          !key->depth.depth_bounds_test &&
          !nir->info.fs.uses_discard &&
@@ -4478,7 +4585,7 @@ llvmpipe_set_shader_buffers(struct pipe_context *pipe,
          llvmpipe->dirty |= LP_NEW_MESH_SSBOS;
          break;
       case MESA_SHADER_FRAGMENT:
-         llvmpipe->fs_ssbo_write_mask &= ~(((1 << count) - 1) << start_slot);
+         llvmpipe->fs_ssbo_write_mask &= ~(BITFIELD_MASK(count) << start_slot);
          llvmpipe->fs_ssbo_write_mask |= writable_bitmask << start_slot;
          llvmpipe->dirty |= LP_NEW_FS_SSBOS;
          break;
@@ -4640,6 +4747,7 @@ make_variant_key(struct llvmpipe_context *lp,
 
    key->flatshade = lp->rasterizer->flatshade;
    key->multisample = lp->rasterizer->multisample;
+   key->whole_pixels = lp->whole_pixel_lines && key->multisample;
    key->no_ms_sample_mask_out = lp->rasterizer->no_ms_sample_mask_out;
    if (lp->active_occlusion_queries && !lp->queries_disabled) {
       key->occlusion_count = true;
@@ -4649,9 +4757,12 @@ make_variant_key(struct llvmpipe_context *lp,
 
    key->coverage_samples = 1;
    key->min_samples = 1;
+   key->forced_samples = lp->framebuffer.forced_samples;
+   assert(!key->forced_samples || !lp->framebuffer.zsbuf.texture);
+   assert(!key->forced_samples || key->multisample == (key->forced_samples > 1));
    if (key->multisample) {
       key->coverage_samples =
-         util_framebuffer_get_num_samples(&lp->framebuffer);
+         util_framebuffer_get_raster_samples(&lp->framebuffer);
       /* Per EXT_shader_framebuffer_fetch spec:
        *
        *   "1. How is framebuffer data treated during multisample rendering?
@@ -4676,7 +4787,9 @@ make_variant_key(struct llvmpipe_context *lp,
        * Therefore we should always enable per-sample shading when FB fetch is
        * used.
        */
-      if (lp->min_samples > 1 || nir->info.fs.uses_fbfetch_output)
+      if (!key->forced_samples &&
+          (lp->min_samples > 1 || nir->info.fs.uses_sample_shading ||
+           nir->info.fs.uses_fbfetch_output))
          key->min_samples = key->coverage_samples;
    }
 

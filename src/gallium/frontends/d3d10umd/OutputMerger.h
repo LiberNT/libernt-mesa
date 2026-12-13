@@ -58,6 +58,15 @@ void ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
                                 const D3D10_DDI_RECT *pRects,
                                 UINT NumRects);
 
+void ClearBufferRects(struct pipe_context *pipe, struct pipe_resource *buffer,
+                      enum pipe_format format, unsigned offset,
+                      unsigned num_elements, const FLOAT pColorRGBA[4],
+                      const D3D10_DDI_RECT *pRects, UINT NumRects);
+
+void ClearTextureRects(struct pipe_context *pipe, const struct pipe_image_view *view,
+                       const FLOAT pColorRGBA[4], const D3D10_DDI_RECT *pRects,
+                       UINT NumRects);
+
 SIZE_T APIENTRY CalcPrivateDepthStencilViewSize(
    D3D10DDI_HDEVICE hDevice,
    __in const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *pCreateDepthStencilView);
@@ -128,5 +137,9 @@ void APIENTRY SetDepthStencilState(D3D10DDI_HDEVICE hDevice,
 struct Device;
 
 bool UpdateFramebufferSize(Device *pDevice);
+
+void BindFramebuffer(Device *pDevice);
+
+void BindBlendState(Device *pDevice);
 
 #endif   /* OUTPUT_MERGER_H */

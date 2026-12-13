@@ -293,7 +293,7 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
    struct d3d12_gfx_pipeline_state *state = &ctx->gfx_pipeline_state;
    enum mesa_prim reduced_prim = state->prim_type == MESA_PRIM_PATCHES ?
       MESA_PRIM_PATCHES : u_reduced_prim(state->prim_type);
-   D3D12_SO_DECLARATION_ENTRY entries[PIPE_MAX_SO_OUTPUTS];
+   D3D12_SO_DECLARATION_ENTRY entries[PIPE_MAX_SO_OUTPUTS * PIPE_MAX_VERTEX_STREAMS];
    UINT strides[PIPE_MAX_VERTEX_STREAMS] = { 0 };
    D3D12_INPUT_ELEMENT_DESC input_attribs[PIPE_MAX_ATTRIBS * 4];
    UINT num_entries = 0, num_strides = 0;

@@ -34,6 +34,7 @@
 #include "Draw.h"
 #include "DxgiFns.h"
 #include "InputAssembly.h"
+#include "Order.h"
 #include "OutputMerger.h"
 #include "Query.h"
 #include "Rasterizer.h"
@@ -104,6 +105,9 @@ static SIZE_T APIENTRY CalcPrivateGeometryShaderWithStreamOutput11(
    D3D10DDI_HDEVICE hDevice,
    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData,
    const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures);
+static void CreateGeometryShaderWithStreamOutputStreams(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *, D3D10DDI_HSHADER,
+   D3D10DDI_HRTSHADER, const D3D10DDIARG_STAGE_IO_SIGNATURES *, const UINT *);
 static void APIENTRY CreateGeometryShaderWithStreamOutput11(
    D3D10DDI_HDEVICE hDevice,
    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData,
@@ -158,6 +162,11 @@ ShaderResourceViewArgs10_1(
    case D3D10DDIRESOURCE_BUFFER:
       args.Buffer = pCreateShaderResourceView->Buffer;
       break;
+   case D3D11DDIRESOURCE_BUFFEREX:
+      args.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+      args.Buffer.FirstElement = pCreateShaderResourceView->BufferEx.FirstElement;
+      args.Buffer.NumElements = pCreateShaderResourceView->BufferEx.NumElements;
+      break;
    case D3D10DDIRESOURCE_TEXTURE1D:
       args.Tex1D = pCreateShaderResourceView->Tex1D;
       break;
@@ -206,20 +215,21 @@ DepthStencilViewArgs10(
 
 
 static bool
-GeometryShaderWithStreamOutputIsD3D10Compatible(
-   const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData)
+GeometryShaderWithStreamOutputIsSupported(
+   const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData,
+   unsigned Streams)
 {
    if ((pCreateData->NumEntries && !pCreateData->pOutputStreamDecl) ||
        (pCreateData->NumStrides && !pCreateData->BufferStridesInBytes))
       return false;
 
    if (pCreateData->NumStrides > PIPE_MAX_SO_BUFFERS ||
-       (pCreateData->RasterizedStream != 0 &&
+       (pCreateData->RasterizedStream >= Streams &&
         pCreateData->RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM))
       return false;
 
    for (UINT i = 0; i < pCreateData->NumEntries; ++i) {
-      if (pCreateData->pOutputStreamDecl[i].Stream != 0)
+      if (pCreateData->pOutputStreamDecl[i].Stream >= Streams)
          return false;
    }
 
@@ -256,6 +266,14 @@ public:
          return;
       Copy(pSignatures->pInputSignature, pSignatures->NumInputSignatureEntries, input);
       Copy(pSignatures->pOutputSignature, pSignatures->NumOutputSignatureEntries, output);
+      for (UINT i = 0; i < output.size(); ++i) {
+         if (!pSignatures->pOutputSignature[i].Stream)
+            continue;
+         streams.resize(output.size());
+         for (UINT j = i; j < output.size(); ++j)
+            streams[j] = pSignatures->pOutputSignature[j].Stream;
+         break;
+      }
       args.pInputSignature = input.empty() ? NULL : input.data();
       args.NumInputSignatureEntries = (UINT)input.size();
       args.pOutputSignature = output.empty() ? NULL : output.data();
@@ -281,6 +299,10 @@ public:
    }
 
    const D3D10DDIARG_STAGE_IO_SIGNATURES *Stage() const { return present ? &args : NULL; }
+
+   /* NULL when every output belongs to the first stream. */
+   const UINT *OutputStreams() const { return streams.empty() ? NULL : streams.data(); }
+
    const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *Tessellation() const { return present ? &tessellation : NULL; }
 
 private:
@@ -299,6 +321,7 @@ private:
 
    bool present;
    std::vector<D3D10DDIARG_SIGNATURE_ENTRY> input, output, patch;
+   std::vector<UINT> streams;
    D3D10DDIARG_STAGE_IO_SIGNATURES args;
    D3D11DDIARG_TESSELLATION_IO_SIGNATURES tessellation;
 };
@@ -329,7 +352,8 @@ CreateGeometryShader11_1(D3D10DDI_HDEVICE hDevice, const UINT *pCode, D3D10DDI_H
                          const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
    StageSignatures10 signatures(pSignatures);
-   CreateGeometryShader(hDevice, pCode, hShader, hRTShader, signatures.Stage());
+   const struct shader_streams streams = { signatures.OutputStreams(), 0 };
+   CreateGeometryShaderStreams(hDevice, pCode, hShader, signatures.Stage(), &streams);
 }
 
 
@@ -350,7 +374,8 @@ CalcPrivateGeometryShaderWithStreamOutput11_1(
    const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
    StageSignatures10 signatures(pSignatures);
-   return CalcPrivateGeometryShaderWithStreamOutput11(hDevice, pCreateData, signatures.Stage());
+   const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT args = { pCreateData->pShaderCode };
+   return CalcPrivateGeometryShaderWithStreamOutput(hDevice, &args, signatures.Stage());
 }
 
 
@@ -362,8 +387,12 @@ CreateGeometryShaderWithStreamOutput11_1(
    const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
    StageSignatures10 signatures(pSignatures);
-   CreateGeometryShaderWithStreamOutput11(hDevice, pCreateData, hShader, hRTShader,
-                                          signatures.Stage());
+   if (!GeometryShaderWithStreamOutputIsSupported(pCreateData, D3D10UMD_MAX_STREAMS)) {
+      SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+      return;
+   }
+   CreateGeometryShaderWithStreamOutputStreams(hDevice, pCreateData, hShader, hRTShader,
+                                               signatures.Stage(), signatures.OutputStreams());
 }
 
 
@@ -429,8 +458,8 @@ CreateRasterizerState11_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_RASTERIZER
                           D3D10DDI_HRTRASTERIZERSTATE hRTRasterizerState)
 {
    D3D10_DDI_RASTERIZER_DESC desc = RasterizerDesc10(pDesc);
-   /* FIXME: ForcedSampleCount rasterizes at the render target's own sample count */
    CreateRasterizerState(hDevice, &desc, hRasterizerState, hRTRasterizerState);
+   CastRasterizerState(hRasterizerState)->forced_samples = (uint8_t)pDesc->ForcedSampleCount;
 }
 
 
@@ -506,11 +535,9 @@ ClearView11_1(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE viewType, VOID *hVie
    if (viewType == D3D10DDI_HT_RENDERTARGETVIEW) {
       D3D10DDI_HRENDERTARGETVIEW hRTV = { hView };
       ClearRenderTargetViewRects(hDevice, hRTV, Color, pRects, NumRects);
-   } else if (viewType == D3D11DDI_HT_UNORDEREDACCESSVIEW && !NumRects) {
+   } else if (viewType == D3D11DDI_HT_UNORDEREDACCESSVIEW) {
       D3D11DDI_HUNORDEREDACCESSVIEW hUAV = { hView };
-      ClearUnorderedAccessViewFloat(hDevice, hUAV, Color);
-   } else {
-      /* TODO: clear rectangles of an unordered access view */
+      ClearUnorderedAccessViewRects(hDevice, hUAV, Color, pRects, NumRects);
    }
 }
 
@@ -766,9 +793,14 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
                                  pDevice->zero_vertex_buffer);
       }
       pDevice->vbuffers_changed = TRUE;
+      if (pipe->create_stream_output_target) {
+         pDevice->empty_so_target =
+            pipe->create_stream_output_target(pipe, pDevice->zero_vertex_buffer, 0, 0);
+      }
+      BindStreamOutputTargets(pDevice, 0, NULL);
    }
 
-   pDevice->draw_so_target = NULL;
+   pDevice->vertex_source = NULL;
 
    if (0) {
       DebugPrintf("pDevice = %p\n", pDevice);
@@ -966,6 +998,8 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       if (isD3D11_1) {
          memset(pCreateData->p11_1DeviceFuncs, 0, sizeof(*pCreateData->p11_1DeviceFuncs));
          FillDeviceFuncs11_1(pCreateData->p11_1DeviceFuncs, p11DeviceFuncs);
+         if (OrderCreate(pDevice))
+            OrderInstall(pCreateData->p11_1DeviceFuncs);
       }
    }
 #endif
@@ -1019,14 +1053,18 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
 
+   OrderDestroy(pDevice);
    pipe->flush(pipe, NULL, 0);
 
    for (i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
       pipe_so_target_reference(&pDevice->so_targets[i], NULL);
    }
-   if (pDevice->draw_so_target) {
-      pipe_so_target_reference(&pDevice->draw_so_target, NULL);
+   if (pipe->set_stream_output_targets) {
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_UNKNOWN);
    }
+   pipe_so_target_reference(&pDevice->empty_so_target, NULL);
+
+   DeleteStreamOutputVariant(pDevice);
 
    pipe->bind_fs_state(pipe, NULL);
    pipe->bind_vs_state(pipe, NULL);
@@ -1038,13 +1076,11 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
       pipe->bind_tes_state(pipe, NULL);
    if (pipe->bind_compute_state)
       pipe->bind_compute_state(pipe, NULL);
-   if (pipe->set_shader_images) {
-      const unsigned max_fs_imgs = MIN2(pipe->screen->shader_caps[MESA_SHADER_FRAGMENT].max_shader_images, 16u);
-      const unsigned max_cs_imgs = MIN2(pipe->screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_images, 16u);
-      if (max_fs_imgs)
-         pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 0, max_fs_imgs, NULL);
-      if (max_cs_imgs)
-         pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 0, max_cs_imgs, NULL);
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
+      if (pDevice->bound_images[stage])
+         pipe->set_shader_images(pipe, (mesa_shader_stage)stage, 0, 0, pDevice->bound_images[stage], NULL);
+      if (pDevice->bound_counters[stage])
+         pipe->set_shader_buffers(pipe, (mesa_shader_stage)stage, 0, pDevice->bound_counters[stage], NULL, 0);
    }
    cso_unbind_context(pDevice->cso);
    cso_destroy_context(pDevice->cso);
@@ -1060,19 +1096,12 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    }
    if (pDevice->default_rasterizer_state)
       pipe->delete_rasterizer_state(pipe, pDevice->default_rasterizer_state);
-   for (unsigned m = 0; m < 2; ++m) {
-      for (unsigned i = 0; i < 2; ++i) {
-         for (unsigned j = 0; j <= PIPE_MAX_CLIP_PLANES; ++j) {
-            if (pDevice->default_rasterizer_variants[m][i][j])
-               pipe->delete_rasterizer_state(pipe,
-                                             pDevice->default_rasterizer_variants[m][i][j]);
-         }
-      }
+   for (unsigned i = 0; i < sizeof(pDevice->default_rasterizer_variants) / sizeof(void *); ++i) {
+      if ((&pDevice->default_rasterizer_variants[0][0][0][0])[i])
+         pipe->delete_rasterizer_state(pipe, (&pDevice->default_rasterizer_variants[0][0][0][0])[i]);
    }
    if (pDevice->default_sampler_state)
       pipe->delete_sampler_state(pipe, pDevice->default_sampler_state);
-   if (pDevice->so_variant_handle)
-      pipe->delete_vs_state(pipe, pDevice->so_variant_handle);
 
    util_unreference_framebuffer_state(&pDevice->fb);
 
@@ -1186,13 +1215,7 @@ SetRenderTargets11(
    (void)UAVRangeSize;
    Device *pDevice = CastDevice(hDevice);
 
-   for (UINT i = 0; i < UAVStartSlot && i < 8u; ++i)
-      pDevice->ps_uavs[i] = NULL;
-   SetPsUnorderedAccessViews(pDevice, UAVStartSlot, NumUAVs,
-                             phUnorderedAccessView, pUAVInitialCounts);
-   for (UINT i = UAVStartSlot + NumUAVs; i < 8u; ++i)
-      pDevice->ps_uavs[i] = NULL;
-   pDevice->ps_uavs_dirty = true;
+   SetGraphicsUnorderedAccessViews(pDevice, UAVStartSlot, NumUAVs, phUnorderedAccessView, pUAVInitialCounts);
 
    SetRenderTargets(hDevice, phRenderTargetView, RTargets, ClearTargets,
                     hDepthStencilView);
@@ -1224,6 +1247,8 @@ CreateResource11(
         D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS |
         D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED |
         D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP |
+        D3D11_1DDI_RESOURCE_MISC_RESTRICTED_CONTENT |
+        D3D11_1DDI_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE_DRIVER |
         D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX |
         D3D10_RESOURCE_MISC_GDI_COMPATIBLE);
 
@@ -1264,10 +1289,14 @@ CreateShaderResourceView11(
    D3D10DDI_HRTSHADERRESOURCEVIEW hRTShaderResourceView)
 {
    Resource *pRes = CastResource(pCreateShaderResourceView->hDrvResource);
-   if (pRes &&
-       (pCreateShaderResourceView->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX ||
-        (pCreateShaderResourceView->ResourceDimension == D3D10DDIRESOURCE_BUFFER &&
-         (pRes->MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED)))) {
+   const bool extended =
+      pCreateShaderResourceView->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX;
+   const bool raw = extended &&
+      (pCreateShaderResourceView->BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW);
+   const bool structured = pRes &&
+      (pRes->MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED);
+   if (pRes && (raw || (structured &&
+        (extended || pCreateShaderResourceView->ResourceDimension == D3D10DDIRESOURCE_BUFFER)))) {
       struct pipe_context *pipe = CastPipeContext(hDevice);
       ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
       memset(pSRView, 0, sizeof *pSRView);
@@ -1277,31 +1306,14 @@ CreateShaderResourceView11(
          return;
       }
 
-      enum pipe_format format = PIPE_FORMAT_R32_UINT;
-      UINT elem_stride = sizeof(uint32_t);
-      UINT first_elem = 0;
-      UINT num_elems = 0;
-
-      if (pCreateShaderResourceView->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
-         first_elem = pCreateShaderResourceView->BufferEx.FirstElement;
-         num_elems = pCreateShaderResourceView->BufferEx.NumElements;
-         if (!(pCreateShaderResourceView->BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW)) {
-            format = FormatTranslateSupported(pipe->screen, pCreateShaderResourceView->Format,
-                                              false, PIPE_BUFFER, 0, PIPE_BIND_SAMPLER_VIEW);
-            if (format == PIPE_FORMAT_NONE) {
-               SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
-               return;
-            }
-            elem_stride = util_format_get_blocksize(format);
-         }
-      } else {
-         first_elem = pCreateShaderResourceView->Buffer.FirstElement;
-         num_elems = pCreateShaderResourceView->Buffer.NumElements;
-         elem_stride = pRes->ByteStride ? pRes->ByteStride : sizeof(uint32_t);
-      }
+      const UINT first_elem = extended ? pCreateShaderResourceView->BufferEx.FirstElement
+                                       : pCreateShaderResourceView->Buffer.FirstElement;
+      const UINT num_elems = extended ? pCreateShaderResourceView->BufferEx.NumElements
+                                      : pCreateShaderResourceView->Buffer.NumElements;
+      const UINT elem_stride = !raw && pRes->ByteStride ? pRes->ByteStride : sizeof(uint32_t);
 
       struct pipe_sampler_view desc = {};
-      u_sampler_view_default_template(&desc, resource, format);
+      u_sampler_view_default_template(&desc, resource, PIPE_FORMAT_R32_UINT);
       desc.u.buf.offset = first_elem * elem_stride;
       desc.u.buf.size = num_elems * elem_stride;
       pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
@@ -1383,7 +1395,7 @@ CalcPrivateGeometryShaderWithStreamOutput11(
    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData,
    const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   if (!GeometryShaderWithStreamOutputIsD3D10Compatible(pCreateData))
+   if (!GeometryShaderWithStreamOutputIsSupported(pCreateData, 1))
       return 0;
 
    D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT args = {};
@@ -1404,11 +1416,26 @@ CreateGeometryShaderWithStreamOutput11(
    D3D10DDI_HRTSHADER hRTShader,
    const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   if (!GeometryShaderWithStreamOutputIsD3D10Compatible(pCreateData)) {
+   if (!GeometryShaderWithStreamOutputIsSupported(pCreateData, 1)) {
       SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
       return;
    }
+   CreateGeometryShaderWithStreamOutputStreams(hDevice, pCreateData, hShader, hRTShader, pSignatures, NULL);
+}
 
+
+static void
+CreateGeometryShaderWithStreamOutputStreams(
+   D3D10DDI_HDEVICE hDevice,
+   const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader,
+   const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+   const UINT *pOutputStreams)
+{
+   const bool rasterized = pCreateData->RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM;
+   const struct shader_streams streams = { pOutputStreams, rasterized ? pCreateData->RasterizedStream : 0 };
+   std::vector<UINT> entry_streams(pCreateData->NumEntries);
    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entries = NULL;
    if (pCreateData->NumEntries) {
       entries = static_cast<D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *>(
@@ -1422,6 +1449,7 @@ CreateGeometryShaderWithStreamOutput11(
          entries[i].OutputSlot = pCreateData->pOutputStreamDecl[i].OutputSlot;
          entries[i].RegisterIndex = pCreateData->pOutputStreamDecl[i].RegisterIndex;
          entries[i].RegisterMask = pCreateData->pOutputStreamDecl[i].RegisterMask;
+         entry_streams[i] = pCreateData->pOutputStreamDecl[i].Stream;
       }
    }
 
@@ -1434,9 +1462,9 @@ CreateGeometryShaderWithStreamOutput11(
    CreateGeometryShaderWithStreamOutputStrides(hDevice, &args,
                                                pCreateData->BufferStridesInBytes,
                                                pCreateData->NumStrides,
-                                               hShader, hRTShader, pSignatures);
-   CastShader(hShader)->no_rasterized_stream =
-      pCreateData->RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM;
+                                               hShader, hRTShader, pSignatures,
+                                               entry_streams.data(), &streams);
+   CastShader(hShader)->no_rasterized_stream = !rasterized;
    free(entries);
 }
 #endif
@@ -1486,6 +1514,14 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    struct pipe_screen *screen = pipe->screen;
 
    *pFormatCaps = 0;
+
+   if (Format == DXGI_FORMAT_NV12 || Format == DXGI_FORMAT_YUY2) {
+      *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+      if (Format == DXGI_FORMAT_NV12)
+         *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+                         D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+      return;
+   }
 
    enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE) {
@@ -1546,9 +1582,9 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    format = FormatTranslateSupported(screen, Format, false,
                                      PIPE_TEXTURE_2D, 0,
                                      PIPE_BIND_SHADER_IMAGE);
-   if (format != PIPE_FORMAT_NONE) {
+   if (format != PIPE_FORMAT_NONE && FormatAllowsTypedStore(Format)) {
       supported = true;
-      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES | D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS;
    }
 
    format = FormatTranslateSupported(screen, Format, false,
@@ -1570,8 +1606,12 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
       if (FormatTranslateSupported(screen, Format, true,
                                    PIPE_TEXTURE_2D, 0,
-                                   PIPE_BIND_DEPTH_STENCIL) != PIPE_FORMAT_NONE)
+                                   PIPE_BIND_DEPTH_STENCIL) != PIPE_FORMAT_NONE) {
          supported = true;
+         if (FormatTranslateSupported(screen, Format, true, PIPE_TEXTURE_2D, 4,
+                                      PIPE_BIND_DEPTH_STENCIL) != PIPE_FORMAT_NONE)
+            *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      }
       break;
    default:
       break;
@@ -1604,7 +1644,7 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
 
    struct pipe_screen *screen = CastPipeContext(hDevice)->screen;
    *pNumQualityLevels = 0;
-   if (!SampleCount || SampleCount > 32)
+   if (!SampleCount || SampleCount > 32 || !FormatMultisamples(Format))
       return;
 
    enum pipe_format format = FormatTranslateSupported(screen, Format, false,

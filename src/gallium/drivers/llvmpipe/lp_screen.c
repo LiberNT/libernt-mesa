@@ -296,6 +296,7 @@ llvmpipe_init_screen_caps(struct pipe_screen *screen)
    caps->vs_window_space_position = true;
    caps->fs_fine_derivative = true;
    caps->sampler_view_target = true;
+   caps->sampler_view_min_lod = true;
    caps->fake_sw_msaa = false;
    caps->texture_query_lod = true;
    caps->conditional_render_inverted = true;
@@ -524,6 +525,7 @@ static const struct nir_shader_compiler_options gallivm_nir_options = {
    .lower_to_scalar = true,
    .lower_uniforms_to_ubo = true,
    .lower_device_index_to_zero = true,
+   .has_rasterization_samples = true,
    .support_16bit_alu = true,
    .lower_fisnormal = true,
    .lower_fquantize2f16 = true,

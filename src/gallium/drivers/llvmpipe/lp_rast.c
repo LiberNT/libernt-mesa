@@ -74,6 +74,23 @@ const float lp_sample_pos_8x[8][2] = { { 0.5625, 0.3125 },
                                        { 0.6875, 0.9375 },
                                        { 0.9375, 0.0625 } };
 
+const float lp_sample_pos_16x[16][2] = { { 0.5625, 0.5625 },
+                                         { 0.4375, 0.3125 },
+                                         { 0.3125, 0.625 },
+                                         { 0.75, 0.4375 },
+                                         { 0.1875, 0.375 },
+                                         { 0.625, 0.8125 },
+                                         { 0.8125, 0.6875 },
+                                         { 0.6875, 0.1875 },
+                                         { 0.375, 0.875 },
+                                         { 0.5, 0.0625 },
+                                         { 0.25, 0.125 },
+                                         { 0.125, 0.75 },
+                                         { 0.0, 0.5 },
+                                         { 0.9375, 0.25 },
+                                         { 0.875, 0.9375 },
+                                         { 0.0625, 0.0 } };
+
 /**
  * Begin rasterizing a scene.
  * Called once per scene by one thread.
@@ -360,13 +377,12 @@ lp_rast_shade_tile(struct lp_rasterizer_task *task,
             depth_sample_stride = scene->zsbuf.sample_stride;
          }
 
-         static_assert(LP_MAX_SAMPLES <= 8, "Code below assumes max of 8 samples");
-         uint64_t mask[2] = { 0, 0 };
-         for (unsigned i = 0; i < MIN2(scene->fb_max_samples, LP_MAX_SAMPLES); i++)
-            mask[i / 4] |= (uint64_t)(0xffff) << (16 * (i % 4));
+         uint64_t mask[LP_RASTER_MASKS];
+         lp_rast_fill_sample_mask(scene, 0xffff, mask);
 
          /* Propagate non-interpolated raster state. */
          lp_rast_task_init_thread_data(&task->thread_data, inputs);
+         lp_rast_set_high_mask(task, mask);
 
          /* run shader on 4x4 block */
          BEGIN_JIT_CALL(state, task);
@@ -421,7 +437,7 @@ void
 lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
                                 const struct lp_rast_shader_inputs *inputs,
                                 unsigned x, unsigned y,
-                                const uint64_t mask[2])
+                                const uint64_t mask[LP_RASTER_MASKS])
 {
    const struct lp_rast_state *state = task->state;
    const struct lp_fragment_shader_variant *variant = state->variant;
@@ -475,6 +491,7 @@ lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
    if ((x % TILE_SIZE) < task->width && (y % TILE_SIZE) < task->height) {
       /* Propagate non-interpolated raster state. */
       lp_rast_task_init_thread_data(&task->thread_data, inputs);
+      lp_rast_set_high_mask(task, mask);
 
       /* run shader on 4x4 block */
       BEGIN_JIT_CALL(state, task);
@@ -504,10 +521,8 @@ lp_rast_shade_quads_mask(struct lp_rasterizer_task *task,
                          unsigned x, unsigned y,
                          unsigned mask)
 {
-   static_assert(LP_MAX_SAMPLES <= 8, "Code below assumes max of 8 samples");
-   uint64_t new_mask[2] = { 0, 0 };
-   for (unsigned i = 0; i < MIN2(task->scene->fb_max_samples, LP_MAX_SAMPLES); i++)
-      new_mask[i / 4] |= ((uint64_t)mask) << (16 * (i % 4));
+   uint64_t new_mask[LP_RASTER_MASKS];
+   lp_rast_fill_sample_mask(task->scene, mask, new_mask);
    lp_rast_shade_quads_mask_sample(task, inputs, x, y, new_mask);
 }
 

@@ -750,17 +750,23 @@ lp_build_fetch_rgba_soa(struct gallivm_state *gallivm,
       return;
    }
 
+   if (format_desc->layout == UTIL_FORMAT_LAYOUT_RGTC &&
+       type.floating && type.width == 32 &&
+       (type.length == 1 || (type.length % 4 == 0))) {
+      lp_build_fetch_rgtc_rgba_soa(gallivm, format_desc, type, base_ptr, offset, i, j, rgba_out);
+      return;
+   }
+
    /*
     * Try calling lp_build_fetch_rgba_aos for all pixels.
     * Should only really hit subsampled, compressed
-    * (for s3tc srgb and rgtc too).
+    * (for s3tc srgb too).
     * (This is invalid for plain 8unorm formats because we're lazy with
     * the swizzle since some results would arrive swizzled, some not.)
     */
 
    if ((format_desc->layout != UTIL_FORMAT_LAYOUT_PLAIN) &&
        (util_format_fits_8unorm(format_desc) ||
-        format_desc->layout == UTIL_FORMAT_LAYOUT_RGTC ||
         format_desc->layout == UTIL_FORMAT_LAYOUT_S3TC) &&
        type.floating && type.width == 32 &&
        (type.length == 1 || (type.length % 4 == 0))) {
@@ -770,10 +776,6 @@ lp_build_fetch_rgba_soa(struct gallivm_state *gallivm,
       const struct util_format_description *flinear_desc;
       const struct util_format_description *frgba8_desc;
       unsigned chan;
-      bool is_signed = (format_desc->format == PIPE_FORMAT_RGTC1_SNORM ||
-                        format_desc->format == PIPE_FORMAT_RGTC2_SNORM ||
-                        format_desc->format == PIPE_FORMAT_LATC1_SNORM ||
-                        format_desc->format == PIPE_FORMAT_LATC2_SNORM);
 
       lp_build_context_init(&bld, gallivm, type);
 
@@ -786,7 +788,6 @@ lp_build_fetch_rgba_soa(struct gallivm_state *gallivm,
       tmp_type.width = 8;
       tmp_type.length = type.length * 4;
       tmp_type.norm = true;
-      tmp_type.sign = is_signed;
 
       packed = lp_build_fetch_rgba_aos(gallivm, flinear_desc, tmp_type,
                                        aligned, base_ptr, offset, i, j, cache);
@@ -796,7 +797,7 @@ lp_build_fetch_rgba_soa(struct gallivm_state *gallivm,
        * The values are now packed so they match ordinary (srgb) RGBA8 format,
        * hence need to use matching format for unpack.
        */
-      frgba8_desc = util_format_description(is_signed ? PIPE_FORMAT_R8G8B8A8_SNORM : PIPE_FORMAT_R8G8B8A8_UNORM);
+      frgba8_desc = util_format_description(PIPE_FORMAT_R8G8B8A8_UNORM);
       if (format_desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB) {
          assert(format_desc->layout == UTIL_FORMAT_LAYOUT_S3TC);
          frgba8_desc = util_format_description(PIPE_FORMAT_R8G8B8A8_SRGB);
@@ -808,15 +809,10 @@ lp_build_fetch_rgba_soa(struct gallivm_state *gallivm,
 
       /*
        * We converted 4 channels. Make sure llvm can drop unneeded ones
-       * (luckily the rgba order is fixed, only LA needs special case).
+       * (luckily the rgba order is fixed).
        */
-      for (chan = 0; chan < 4; chan++) {
-         enum pipe_swizzle swizzle = format_desc->swizzle[chan];
-         if (chan == 3 && util_format_is_luminance_alpha(format)) {
-            swizzle = PIPE_SWIZZLE_W;
-         }
-         rgba_out[chan] = lp_build_swizzle_soa_channel(&bld, rgba, swizzle);
-      }
+      for (chan = 0; chan < 4; chan++)
+         rgba_out[chan] = lp_build_swizzle_soa_channel(&bld, rgba, format_desc->swizzle[chan]);
       return;
    }
 

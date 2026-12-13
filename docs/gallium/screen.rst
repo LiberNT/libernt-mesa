@@ -271,6 +271,9 @@ Capability about the features and limits of the driver/GPU.
   different than the underlying resource's, as permitted by
   :ext:`GL_ARB_texture_view`. For example a 2d array texture may be reinterpreted as a
   cube (array) texture and vice-versa.
+* ``pipe_caps.sampler_view_min_lod``: Whether the driver honors
+  pipe_sampler_view::u.tex.min_lod_clamp, including clamps past the last level
+  of the view, which then reads as out of bounds.
 * ``pipe_caps.clip_halfz``: Whether the driver supports the
   pipe_rasterizer_state::clip_halfz being set to true. This is required
   for enabling :ext:`GL_ARB_clip_control`.

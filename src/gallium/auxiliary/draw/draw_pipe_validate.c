@@ -73,7 +73,7 @@ draw_need_pipeline(const struct draw_context *draw,
          return true;
 
       /* AA lines */
-      if ((!rasterizer->multisample && rasterizer->line_smooth) && draw->pipeline.aaline)
+      if (draw_smooths_lines(rasterizer) && draw->pipeline.aaline)
          return true;
 
       if (draw_current_shader_num_written_culldistances(draw))
@@ -157,7 +157,7 @@ validate_pipeline(struct draw_stage *stage)
    /* drawing wide, non-AA lines? */
    wide_lines = rast->line_width != 1.0f &&
                 roundf(rast->line_width) > draw->pipeline.wide_line_threshold &&
-                (!rast->line_smooth || rast->multisample);
+                !draw_smooths_lines(rast);
 
    /* drawing large/sprite points (but not AA points)? */
    if (rast->sprite_coord_enable && draw->pipeline.point_sprite)
@@ -178,7 +178,7 @@ validate_pipeline(struct draw_stage *stage)
     * shorter pipelines for lines & points.
     */
 
-   if ((!rast->multisample && rast->line_smooth) && draw->pipeline.aaline) {
+   if (draw_smooths_lines(rast) && draw->pipeline.aaline) {
       draw->pipeline.aaline->next = next;
       next = draw->pipeline.aaline;
       precalc_flat = true;

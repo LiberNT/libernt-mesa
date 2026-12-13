@@ -475,14 +475,7 @@ draw_instances(struct draw_context *draw,
    draw->start_instance = info->start_instance;
 
    for (unsigned instance = 0; instance < info->instance_count; instance++) {
-      unsigned instance_idx = instance + info->start_instance;
       draw->instance_id = instance;
-      /* check for overflow */
-      if (instance_idx < instance ||
-          instance_idx < draw->start_instance) {
-         /* if we overflown just set the instance id to the max */
-         draw->instance_id = 0xffffffff;
-      }
 
       draw->pt.user.drawid = drawid_offset;
       draw_new_instance(draw);

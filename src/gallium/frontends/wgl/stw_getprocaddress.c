@@ -54,6 +54,7 @@ struct stw_extension_entry
 };
 
 #define STW_EXTENSION_ENTRY(P) { #P, (PROC) P }
+#define STW_EXTENSION_ENTRY_CDECL(P) { #P, (PROC) (void *) P }
 
 static const struct stw_extension_entry stw_extension_entries[] = {
 
@@ -97,9 +98,9 @@ static const struct stw_extension_entry stw_extension_entries[] = {
    STW_EXTENSION_ENTRY( wglUpdateSharedTextureROS ),
    STW_EXTENSION_ENTRY( wglControlPresentationTraceROS ),
 #endif
-   STW_EXTENSION_ENTRY( wglMesaGLInteropQueryDeviceInfo ),
-   STW_EXTENSION_ENTRY( wglMesaGLInteropExportObject ),
-   STW_EXTENSION_ENTRY( wglMesaGLInteropFlushObjects ),
+   STW_EXTENSION_ENTRY_CDECL( wglMesaGLInteropQueryDeviceInfo ),
+   STW_EXTENSION_ENTRY_CDECL( wglMesaGLInteropExportObject ),
+   STW_EXTENSION_ENTRY_CDECL( wglMesaGLInteropFlushObjects ),
    { NULL, NULL }
 };
 

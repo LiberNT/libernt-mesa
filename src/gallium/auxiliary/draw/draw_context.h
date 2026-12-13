@@ -132,6 +132,9 @@ void draw_set_rasterizer_state(struct draw_context *draw,
                                const struct pipe_rasterizer_state *raster,
                                void *rast_handle);
 
+bool
+draw_rasterizes_lines(const struct draw_context *draw, enum mesa_prim mode);
+
 void draw_set_rasterize_stage(struct draw_context *draw,
                               struct draw_stage *stage);
 

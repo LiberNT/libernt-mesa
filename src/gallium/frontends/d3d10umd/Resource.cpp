@@ -38,6 +38,7 @@
 
 #include "Debug.h"
 
+#include "util/os_memory.h"
 #include "util/u_math.h"
 #include "util/u_rect.h"
 #include "util/u_surface.h"
@@ -237,6 +238,170 @@ ConvertDepthStencilLayout(void *map, unsigned stride, unsigned layer_stride,
 /*
  * ----------------------------------------------------------------------
  *
+ * Planes --
+ *
+ *    An NV12 resource keeps its luma in `resource` and its interleaved,
+ *    half-size chroma in `chroma`. A YUY2 resource is one plane whose
+ *    texels hold two pixels each. The runtime addresses both in pixels.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+struct Plane
+{
+   struct pipe_resource *resource;
+   unsigned x_shift;
+   unsigned y_shift;
+};
+
+
+static unsigned
+PlaneCount(const Resource *pResource)
+{
+   return pResource->chroma ? 2 : 1;
+}
+
+
+static Plane
+GetPlane(const Resource *pResource, unsigned index)
+{
+   assert(index < PlaneCount(pResource));
+   const unsigned subsampled = index || pResource->Format == DXGI_FORMAT_YUY2;
+   Plane plane = { index ? pResource->chroma : pResource->resource, subsampled, index };
+   return plane;
+}
+
+
+static void
+PlaneBox(const Plane *plane, const D3D10_DDI_BOX *pBox, unsigned layer, struct pipe_box *box)
+{
+   const unsigned x_round = (1u << plane->x_shift) - 1, y_round = (1u << plane->y_shift) - 1;
+
+   box->x = pBox->left >> plane->x_shift;
+   box->y = pBox->top >> plane->y_shift;
+   box->z = pBox->front + layer;
+   box->width  = ((pBox->right + x_round) >> plane->x_shift) - box->x;
+   box->height = ((pBox->bottom + y_round) >> plane->y_shift) - box->y;
+   box->depth  = pBox->back - pBox->front;
+}
+
+
+static DXGI_FORMAT
+PlaneFormat(DXGI_FORMAT Format)
+{
+   switch (Format) {
+   case DXGI_FORMAT_NV12:
+      return DXGI_FORMAT_R8_UNORM;
+   case DXGI_FORMAT_YUY2:
+      return DXGI_FORMAT_R8G8B8A8_UNORM;
+   default:
+      return Format;
+   }
+}
+
+
+/* The template addresses the first plane in its own texels. */
+static void
+PlaneTemplate(DXGI_FORMAT Format, struct pipe_resource *templat)
+{
+   if (Format == DXGI_FORMAT_YUY2)
+      templat->width0 = DIV_ROUND_UP(templat->width0, 2);
+}
+
+
+/* A shared resource brings its chroma plane along, chained behind the luma plane. */
+static HRESULT
+CreatePlanes(struct pipe_screen *screen, Resource *pResource, const struct pipe_resource *luma, bool shared)
+{
+   if (pResource->Format != DXGI_FORMAT_NV12)
+      return S_OK;
+   assert(pResource->resource && !pResource->chroma && pResource->NumSubResources);
+   assert(!((luma->width0 | luma->height0) & 1) && luma->nr_samples <= 1);
+   if (shared) {
+      if (!pResource->resource->next)
+         return DXGI_DDI_ERR_UNSUPPORTED;
+      pipe_resource_reference(&pResource->chroma, pResource->resource->next);
+   } else {
+      struct pipe_resource chroma = *luma;
+
+      chroma.format = PIPE_FORMAT_R8G8_UNORM;
+      chroma.width0 /= 2;
+      chroma.height0 /= 2;
+      pResource->chroma = screen->resource_create(screen, &chroma);
+   }
+   pResource->planar_maps = (PlanarMap *)calloc(pResource->NumSubResources, sizeof *pResource->planar_maps);
+   return pResource->chroma && pResource->planar_maps ? S_OK : E_OUTOFMEMORY;
+}
+
+
+static void
+ReleasePlanes(Resource *pResource)
+{
+   free(pResource->planar_maps);
+   pResource->planar_maps = NULL;
+   pipe_resource_reference(&pResource->chroma, NULL);
+   pipe_resource_reference(&pResource->resource, NULL);
+   pResource->NumSubResources = 0;
+}
+
+
+static bool
+WriteTexture(struct pipe_context *pipe, struct pipe_resource *resource, DXGI_FORMAT Format,
+             unsigned level, const struct pipe_box *box, unsigned usage,
+             const void *data, unsigned row_pitch, unsigned depth_pitch)
+{
+   struct pipe_transfer *transfer;
+   void *map = pipe->texture_map(pipe, resource, level, PIPE_MAP_WRITE | usage, box, &transfer);
+   assert(map);
+   if (!map)
+      return false;
+
+   const enum pipe_format source = FormatCompressedSource(Format, resource->format);
+   for (int z = 0; z < box->depth; ++z) {
+      uint8_t *dst = (uint8_t *)map + z * transfer->layer_stride;
+      const uint8_t *src = (const uint8_t *)data + z * depth_pitch;
+      if (source != PIPE_FORMAT_NONE) {
+         util_format_translate(resource->format, dst, transfer->stride, 0, 0,
+                               source, src, row_pitch, 0, 0, box->width, box->height);
+      } else {
+         util_copy_rect(dst, resource->format, transfer->stride, 0, 0,
+                        box->width, box->height, src, row_pitch, 0, 0);
+      }
+   }
+   if (DepthStencilLayoutDiffers(resource->format)) {
+      ConvertDepthStencilLayout(map, transfer->stride, transfer->layer_stride,
+                                box->width, box->height, box->depth, false);
+   }
+   pipe_texture_unmap(pipe, transfer);
+   return true;
+}
+
+
+static bool
+ReadPlane(struct pipe_context *pipe, struct pipe_resource *resource, unsigned level,
+          const struct pipe_box *box, uint8_t *data, unsigned row_pitch)
+{
+   struct pipe_transfer *transfer;
+   const void *map = pipe->texture_map(pipe, resource, level, PIPE_MAP_READ, box, &transfer);
+   if (!map)
+      return false;
+   util_copy_rect(data, resource->format, row_pitch, 0, 0, box->width, box->height,
+                  (const uint8_t *)map, transfer->stride, 0, 0);
+   pipe_texture_unmap(pipe, transfer);
+   return true;
+}
+
+
+static unsigned
+PlanarMapPitch(const struct pipe_box *luma)
+{
+   return align(luma->width, 16);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
  * CreateResource --
  *
  *    The CreateResource function creates a resource.
@@ -367,6 +532,9 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       templat.bind |= PIPE_BIND_SCANOUT;
    templat.usage      = translate_resource_usage(pCreateResource->Usage);
 
+   const DXGI_FORMAT StorageFormat = PlaneFormat(pCreateResource->Format);
+   PlaneTemplate(pCreateResource->Format, &templat);
+
    if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
       assert(templat.target == PIPE_BUFFER);
       templat.format = PIPE_FORMAT_R8_UINT;
@@ -378,14 +546,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       templat.format = PIPE_FORMAT_NONE;
       if (!templat.bind) {
          templat.format = FormatTranslateSupported(
-            screen, pCreateResource->Format,
+            screen, StorageFormat,
             util_format_is_depth_or_stencil(
-               FormatTranslate(pCreateResource->Format, true)),
+               FormatTranslate(StorageFormat, true)),
             templat.target, templat.nr_samples, PIPE_BIND_SAMPLER_VIEW);
       }
       if (templat.format == PIPE_FORMAT_NONE) {
          templat.format = FormatTranslateSupported(screen,
-                                                   pCreateResource->Format,
+                                                   StorageFormat,
                                                    bindDepthStencil,
                                                    templat.target,
                                                    templat.nr_samples,
@@ -410,10 +578,18 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    }
 
    pResource->NumSubResources = pCreateResource->MipLevels * pCreateResource->ArraySize;
+   const HRESULT hr = CreatePlanes(screen, pResource, &templat, (templat.bind & PIPE_BIND_SHARED) != 0);
+   if (FAILED(hr)) {
+      d3d10_destroy_resource(pipe, pResource->resource);
+      ReleasePlanes(pResource);
+      SetError(hDevice, hr);
+      return;
+   }
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
    if (!pResource->transfers) {
-      pipe_resource_reference(&pResource->resource, NULL);
+      d3d10_destroy_resource(pipe, pResource->resource);
+      ReleasePlanes(pResource);
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
@@ -447,48 +623,17 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
             const D3D10_DDIARG_SUBRESOURCE_UP* pInitialDataUP =
                   &pCreateResource->pInitialDataUP[SubResource];
 
-            unsigned level;
-            struct pipe_box box;
-            subResourceBox(pResource->resource, SubResource, &level, &box);
+            const uint8_t *data = (const uint8_t *)pInitialDataUP->pSysMem;
 
-            struct pipe_transfer *transfer;
-            void *map;
-            map = pipe->texture_map(pipe,
-                                    pResource->resource,
-                                    level,
-                                    PIPE_MAP_WRITE |
-                                    PIPE_MAP_UNSYNCHRONIZED,
-                                    &box,
-                                    &transfer);
-            assert(map);
-            if (map) {
-               enum pipe_format source =
-                  FormatCompressedSource(pResource->Format, templat.format);
-               for (int z = 0; z < box.depth; ++z) {
-                  uint8_t *dst = (uint8_t*)map + z*transfer->layer_stride;
-                  const uint8_t *src = (const uint8_t*)pInitialDataUP->pSysMem + z*pInitialDataUP->SysMemSlicePitch;
-                  if (source != PIPE_FORMAT_NONE) {
-                     util_format_translate(templat.format, dst,
-                                           transfer->stride, 0, 0,
-                                           source, src,
-                                           pInitialDataUP->SysMemPitch, 0, 0,
-                                           box.width, box.height);
-                     continue;
-                  }
-                  util_copy_rect(dst,
-                                 templat.format,
-                                 transfer->stride,
-                                 0, 0, box.width, box.height,
-                                 src,
-                                 pInitialDataUP->SysMemPitch,
-                                 0, 0);
-               }
-               if (DepthStencilLayoutDiffers(pResource->resource->format)) {
-                  ConvertDepthStencilLayout(map, transfer->stride,
-                                            transfer->layer_stride, box.width,
-                                            box.height, box.depth, false);
-               }
-               pipe_texture_unmap(pipe, transfer);
+            for (unsigned i = 0; i < PlaneCount(pResource); ++i) {
+               const Plane plane = GetPlane(pResource, i);
+               unsigned level;
+               struct pipe_box box;
+               subResourceBox(plane.resource, SubResource, &level, &box);
+               WriteTexture(pipe, plane.resource, pResource->Format, level, &box,
+                            PIPE_MAP_UNSYNCHRONIZED, data, pInitialDataUP->SysMemPitch,
+                            pInitialDataUP->SysMemSlicePitch);
+               data += (size_t)pInitialDataUP->SysMemPitch * box.height;
             }
          }
       }
@@ -592,6 +737,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    if (desc.Primary)
       templat.bind |= PIPE_BIND_SCANOUT;
    templat.usage = translate_resource_usage(desc.Usage);
+   PlaneTemplate(desc.Format, &templat);
 
    if (desc.Format == DXGI_FORMAT_UNKNOWN) {
       if (templat.target != PIPE_BUFFER)
@@ -603,7 +749,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
       const BOOL bindDepthStencil =
          !!(desc.BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL);
       templat.format = FormatTranslateSupported(screen,
-                                                desc.Format,
+                                                PlaneFormat(desc.Format),
                                                 bindDepthStencil,
                                                 templat.target,
                                                 templat.nr_samples,
@@ -626,11 +772,20 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    }
 
    pResource->NumSubResources = desc.MipLevels * desc.ArraySize;
-   pResource->transfers = (struct pipe_transfer **)calloc(
-      pResource->NumSubResources, sizeof(*pResource->transfers));
-   if (!pResource->transfers) {
-      pipe_resource_reference(&pResource->resource, NULL);
-      SetError(hDevice, E_OUTOFMEMORY);
+   {
+      HRESULT hr = CreatePlanes(screen, pResource, &templat, true);
+
+      if (SUCCEEDED(hr)) {
+         pResource->transfers = (struct pipe_transfer **)calloc(
+            pResource->NumSubResources, sizeof(*pResource->transfers));
+         if (!pResource->transfers)
+            hr = E_OUTOFMEMORY;
+      }
+      if (FAILED(hr)) {
+         d3d10_destroy_resource(pipe, pResource->resource);
+         ReleasePlanes(pResource);
+         SetError(hDevice, hr);
+      }
    }
    return;
 
@@ -666,9 +821,14 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
       DetachSrvFromResource(pResource->srvs_head);
    }
 
+   if (CastDevice(hDevice)->vertex_source == pResource) {
+      CastDevice(hDevice)->vertex_source = NULL;
+   }
    if (pResource->so_target) {
       pipe_so_target_reference(&pResource->so_target, NULL);
    }
+   assert(pResource->deferred == (pResource->discarded ? 1 : 0));
+   os_free_aligned(pResource->discarded);
 
    for (UINT SubResource = 0; SubResource < pResource->NumSubResources; ++SubResource) {
       if (pResource->transfers[SubResource]) {
@@ -680,11 +840,76 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
          pResource->transfers[SubResource] = NULL;
       }
    }
+   for (UINT SubResource = 0; pResource->planar_maps && SubResource < pResource->NumSubResources; ++SubResource)
+      free(pResource->planar_maps[SubResource].data);
+   free(pResource->planar_maps);
    free(pResource->transfers);
    free(pResource->maps);
 
+   pipe_resource_reference(&pResource->chroma, NULL);
    d3d10_destroy_resource(pipe, pResource->resource);
    pipe_resource_reference(&pResource->resource, NULL);
+}
+
+
+static void
+MapPlanes(D3D10DDI_HDEVICE hDevice, Resource *pResource, UINT SubResource, unsigned level,
+          const struct pipe_box *luma, unsigned usage, D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)
+{
+   struct pipe_context *pipe = CastPipeContext(hDevice);
+   PlanarMap *map = &pResource->planar_maps[SubResource];
+   const unsigned pitch = PlanarMapPitch(luma);
+   const bool discard = usage & (PIPE_MAP_DISCARD_WHOLE_RESOURCE | PIPE_MAP_DISCARD_RANGE);
+
+   assert(!map->data);
+   map->data = (uint8_t *)malloc((size_t)pitch * luma->height * 3 / 2);
+   if (!map->data) {
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
+   map->write = usage & PIPE_MAP_WRITE;
+
+   uint8_t *data = map->data;
+   for (unsigned i = 0; !discard && i < PlaneCount(pResource); ++i) {
+      const Plane plane = GetPlane(pResource, i);
+      struct pipe_box box;
+      subResourceBox(plane.resource, SubResource, &level, &box);
+      if (!ReadPlane(pipe, plane.resource, level, &box, data, pitch)) {
+         free(map->data);
+         map->data = NULL;
+         SetError(hDevice, E_FAIL);
+         return;
+      }
+      data += (size_t)pitch * box.height;
+   }
+
+   pMappedSubResource->pData = map->data;
+   pMappedSubResource->RowPitch = pitch;
+   pMappedSubResource->DepthPitch = pitch * luma->height;
+}
+
+
+static void
+UnmapPlanes(struct pipe_context *pipe, Resource *pResource, UINT SubResource)
+{
+   PlanarMap *map = &pResource->planar_maps[SubResource];
+   const uint8_t *data = map->data;
+   unsigned pitch = 0;
+
+   for (unsigned i = 0; map->write && i < PlaneCount(pResource); ++i) {
+      const Plane plane = GetPlane(pResource, i);
+      unsigned level;
+      struct pipe_box box;
+      subResourceBox(plane.resource, SubResource, &level, &box);
+      if (!i)
+         pitch = PlanarMapPitch(&box);
+      WriteTexture(pipe, plane.resource, pResource->Format, level, &box,
+                   PIPE_MAP_DISCARD_RANGE, data, pitch, 0);
+      data += (size_t)pitch * box.height;
+   }
+   free(map->data);
+   map->data = NULL;
+   map->write = false;
 }
 
 
@@ -747,6 +972,11 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
 
    assert(!pResource->transfers[SubResource]);
 
+   if (pResource->chroma) {
+      MapPlanes(hDevice, pResource, SubResource, level, &box, usage, pMappedSubResource);
+      return;
+   }
+
    void *map;
    if (pResource->buffer) {
       map = pipe->buffer_map(pipe,
@@ -791,7 +1021,9 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pMappedSubResource->pData = map;
    pMappedSubResource->RowPitch = pResource->transfers[SubResource]->stride;
-   pMappedSubResource->DepthPitch = pResource->transfers[SubResource]->layer_stride;
+   pMappedSubResource->DepthPitch = pResource->buffer
+      ? pResource->transfers[SubResource]->stride
+      : pResource->transfers[SubResource]->layer_stride;
 }
 
 
@@ -816,6 +1048,11 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
    Resource *pResource = CastResource(hResource);
 
    assert(SubResource < pResource->NumSubResources);
+
+   if (pResource->planar_maps && pResource->planar_maps[SubResource].data) {
+      UnmapPlanes(pipe, pResource, SubResource);
+      return;
+   }
 
    if (pResource->transfers[SubResource]) {
       if (pResource->buffer) {
@@ -935,29 +1172,26 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
       return;
    }
 
-   /* could also use one 3d copy for arrays */
-   for (unsigned layer = 0; layer < dst_resource->array_size; ++layer) {
-      for (unsigned level = 0; level <= dst_resource->last_level; ++level) {
-         struct pipe_box box;
-         box.x = 0;
-         box.y = 0;
-         box.z = 0 + layer;
-         box.width  = u_minify(dst_resource->width0,  level);
-         box.height = u_minify(dst_resource->height0, level);
-         box.depth  = u_minify(dst_resource->depth0,  level);
+   assert(PlaneCount(pDstResource) == PlaneCount(pSrcResource));
+   for (unsigned i = 0; i < PlaneCount(pDstResource); ++i) {
+      dst_resource = GetPlane(pDstResource, i).resource;
+      src_resource = GetPlane(pSrcResource, i).resource;
 
-	 if (compatible) {
+      /* could also use one 3d copy for arrays */
+      for (unsigned layer = 0; layer < dst_resource->array_size; ++layer) {
+         for (unsigned level = 0; level <= dst_resource->last_level; ++level) {
+            struct pipe_box box;
+            box.x = 0;
+            box.y = 0;
+            box.z = 0 + layer;
+            box.width  = u_minify(dst_resource->width0,  level);
+            box.height = u_minify(dst_resource->height0, level);
+            box.depth  = u_minify(dst_resource->depth0,  level);
             pipe->resource_copy_region(pipe,
                                        dst_resource, level,
                                        0, 0, layer,
                                        src_resource, level,
                                        &box);
-         } else {
-            util_resource_copy_region(pipe,
-                                      dst_resource, level,
-                                      0, 0, layer,
-                                      src_resource, level,
-                                      &box);
          }
       }
    }
@@ -967,64 +1201,64 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
 /*
  * ----------------------------------------------------------------------
  *
- * ResourceCopyRegion --
+ * CopyOverlappingRegion --
  *
- *    The ResourceCopyRegion function copies a source subresource
- *    region to a location on a destination subresource.
+ *    Copy between overlapping regions of one subresource. The result is
+ *    that of reading the whole source before the first write, which
+ *    pipe_context::resource_copy_region does not guarantee.
  *
  * ----------------------------------------------------------------------
  */
 
-void APIENTRY
-ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
-                   D3D10DDI_HRESOURCE hDstResource,         // IN
-                   UINT DstSubResource,                     // IN
-                   UINT DstX,                               // IN
-                   UINT DstY,                               // IN
-                   UINT DstZ,                               // IN
-                   D3D10DDI_HRESOURCE hSrcResource,         // IN
-                   UINT SrcSubResource,                     // IN
-                   __in_opt const D3D10_DDI_BOX *pSrcBox)   // IN (optional)
+static void
+CopyOverlappingRegion(D3D10DDI_HDEVICE hDevice,
+                      struct pipe_resource *resource,
+                      unsigned level,
+                      unsigned x, unsigned y, unsigned z,
+                      const struct pipe_box *src_box)
 {
-   LOG_ENTRYPOINT();
+   struct pipe_context *pipe = CastDevice(hDevice)->pipe;
+   struct pipe_resource templat = {};
+   templat.target = resource->target == PIPE_BUFFER || resource->target == PIPE_TEXTURE_3D ?
+      resource->target : PIPE_TEXTURE_2D;
+   templat.format = resource->format;
+   templat.width0 = src_box->width;
+   templat.height0 = src_box->height;
+   templat.depth0 = templat.target == PIPE_TEXTURE_3D ? src_box->depth : 1;
+   templat.array_size = 1;
+   templat.usage = PIPE_USAGE_DEFAULT;
+   assert(templat.target == PIPE_TEXTURE_3D || src_box->depth == 1);
+   assert(resource->nr_samples <= 1);
 
-   Device *pDevice = CastDevice(hDevice);
-   if (!CheckPredicate(pDevice)) {
+   struct pipe_resource *temporary = pipe->screen->resource_create(pipe->screen, &templat);
+   if (!temporary) {
+      SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
 
-   struct pipe_context *pipe = pDevice->pipe;
-   Resource *pDstResource = CastResource(hDstResource);
-   Resource *pSrcResource = CastResource(hSrcResource);
-   struct pipe_resource *dst_resource = pDstResource->resource;
-   struct pipe_resource *src_resource = pSrcResource->resource;
+   struct pipe_box box = *src_box;
+   box.x = box.y = box.z = 0;
+   pipe->resource_copy_region(pipe, temporary, 0, 0, 0, 0, resource, level, src_box);
+   pipe->resource_copy_region(pipe, resource, level, x, y, z, temporary, 0, &box);
+   pipe_resource_reference(&temporary, NULL);
+}
 
-   unsigned dst_level = DstSubResource % (dst_resource->last_level + 1);
-   unsigned dst_layer = DstSubResource / (dst_resource->last_level + 1);
-   unsigned src_level = SrcSubResource % (src_resource->last_level + 1);
-   unsigned src_layer = SrcSubResource / (src_resource->last_level + 1);
 
-   struct pipe_box src_box;
-   if (pSrcBox) {
-      src_box.x = pSrcBox->left;
-      src_box.y = pSrcBox->top;
-      src_box.z = pSrcBox->front + src_layer;
-      src_box.width  = pSrcBox->right  - pSrcBox->left;
-      src_box.height = pSrcBox->bottom - pSrcBox->top;
-      src_box.depth  = pSrcBox->back   - pSrcBox->front;
-   } else {
-      src_box.x = 0;
-      src_box.y = 0;
-      src_box.z = 0 + src_layer;
-      src_box.width  = u_minify(src_resource->width0,  src_level);
-      src_box.height = u_minify(src_resource->height0, src_level);
-      src_box.depth  = u_minify(src_resource->depth0,  src_level);
-   }
+static void
+CopyPlaneRegion(D3D10DDI_HDEVICE hDevice,
+                DXGI_FORMAT DstFormat, struct pipe_resource *dst_resource, UINT DstSubResource,
+                UINT DstX, UINT DstY, UINT DstZ,
+                DXGI_FORMAT SrcFormat, struct pipe_resource *src_resource, unsigned src_level,
+                struct pipe_box src_box)
+{
+   struct pipe_context *pipe = CastPipeContext(hDevice);
+   const unsigned dst_level = DstSubResource % (dst_resource->last_level + 1);
+   const unsigned dst_layer = DstSubResource / (dst_resource->last_level + 1);
 
    enum pipe_format dst_source =
-      FormatCompressedSource(pDstResource->Format, dst_resource->format);
+      FormatCompressedSource(DstFormat, dst_resource->format);
    enum pipe_format src_source =
-      FormatCompressedSource(pSrcResource->Format, src_resource->format);
+      FormatCompressedSource(SrcFormat, src_resource->format);
    if (dst_source != src_source) {
       if (dst_source == PIPE_FORMAT_NONE || src_source != PIPE_FORMAT_NONE ||
           util_format_get_blocksize(src_resource->format) !=
@@ -1067,6 +1301,19 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
       return;
    }
 
+   if (src_resource == dst_resource && src_level == dst_level) {
+      const int dx = abs((int)DstX - src_box.x);
+      const int dy = abs((int)DstY - src_box.y);
+      const int dz = abs((int)(DstZ + dst_layer) - src_box.z);
+      if (!dx && !dy && !dz)
+         return;
+      if (dx < src_box.width && dy < src_box.height && dz < src_box.depth) {
+         CopyOverlappingRegion(hDevice, dst_resource, dst_level, DstX, DstY,
+                               DstZ + dst_layer, &src_box);
+         return;
+      }
+   }
+
    if (areResourcesCompatible(src_resource, dst_resource)) {
       pipe->resource_copy_region(pipe,
                                  dst_resource, dst_level,
@@ -1079,6 +1326,59 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
                                 DstX, DstY, DstZ + dst_layer,
                                 src_resource, src_level,
                                 &src_box);
+   }
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * ResourceCopyRegion --
+ *
+ *    The ResourceCopyRegion function copies a source subresource
+ *    region to a location on a destination subresource.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+void APIENTRY
+ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
+                   D3D10DDI_HRESOURCE hDstResource,         // IN
+                   UINT DstSubResource,                     // IN
+                   UINT DstX,                               // IN
+                   UINT DstY,                               // IN
+                   UINT DstZ,                               // IN
+                   D3D10DDI_HRESOURCE hSrcResource,         // IN
+                   UINT SrcSubResource,                     // IN
+                   __in_opt const D3D10_DDI_BOX *pSrcBox)   // IN (optional)
+{
+   LOG_ENTRYPOINT();
+
+   Device *pDevice = CastDevice(hDevice);
+   if (!CheckPredicate(pDevice)) {
+      return;
+   }
+
+   Resource *pDstResource = CastResource(hDstResource);
+   Resource *pSrcResource = CastResource(hSrcResource);
+
+   assert(PlaneCount(pDstResource) == PlaneCount(pSrcResource));
+   for (unsigned i = 0; i < PlaneCount(pDstResource); ++i) {
+      const Plane dst = GetPlane(pDstResource, i), src = GetPlane(pSrcResource, i);
+      const unsigned src_level = SrcSubResource % (src.resource->last_level + 1);
+      const unsigned src_layer = SrcSubResource / (src.resource->last_level + 1);
+      struct pipe_box src_box;
+
+      if (pSrcBox) {
+         PlaneBox(&src, pSrcBox, src_layer, &src_box);
+      } else {
+         unsigned level;
+         subResourceBox(src.resource, SrcSubResource, &level, &src_box);
+         assert(level == src_level);
+      }
+      CopyPlaneRegion(hDevice, pDstResource->Format, dst.resource, DstSubResource,
+                      DstX >> dst.x_shift, DstY >> dst.y_shift, DstZ,
+                      pSrcResource->Format, src.resource, src_level, src_box);
    }
 }
 
@@ -1106,6 +1406,8 @@ ResourceResolveSubResource(D3D10DDI_HDEVICE hDevice,        // IN
    struct pipe_resource *dst = CastPipeResource(hDstResource);
    struct pipe_resource *src = CastPipeResource(hSrcResource);
    if (!dst || !src || src->nr_samples <= 1 || dst->nr_samples > 1)
+      return;
+   if (!CheckPredicate(CastDevice(hDevice)))
       return;
 
    struct pipe_blit_info blit = {};
@@ -1203,76 +1505,32 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
 
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
-   struct pipe_resource *dst_resource = pDstResource->resource;
+   const uint8_t *data = (const uint8_t *)pSysMemUP;
 
-   unsigned level;
-   struct pipe_box box;
-
-   if (pDstBox) {
-      UINT DstMipLevels = dst_resource->last_level + 1;
-      level = DstSubResource % DstMipLevels;
-      unsigned dst_layer = DstSubResource / DstMipLevels;
-      box.x = pDstBox->left;
-      box.y = pDstBox->top;
-      box.z = pDstBox->front + dst_layer;
-      box.width  = pDstBox->right  - pDstBox->left;
-      box.height = pDstBox->bottom - pDstBox->top;
-      box.depth  = pDstBox->back   - pDstBox->front;
-   } else {
-      subResourceBox(dst_resource, DstSubResource, &level, &box);
-   }
-
-   struct pipe_transfer *transfer;
-   void *map;
-   const unsigned discard_flag =
-      (!pDstBox && dst_resource->last_level == 0 && dst_resource->array_size <= 1)
-         ? PIPE_MAP_DISCARD_WHOLE_RESOURCE
-         : PIPE_MAP_DISCARD_RANGE;
    if (pDstResource->buffer) {
-      map = pipe->buffer_map(pipe,
-                              dst_resource,
-                              level,
-                              PIPE_MAP_WRITE | discard_flag,
-                              &box,
-                              &transfer);
-   } else {
-      map = pipe->texture_map(pipe,
-                              dst_resource,
-                              level,
-                              PIPE_MAP_WRITE | discard_flag,
-                              &box,
-                              &transfer);
+      struct pipe_resource *buffer = pDstResource->resource;
+      const unsigned offset = pDstBox ? pDstBox->left : 0;
+      const unsigned size = pDstBox ? pDstBox->right - pDstBox->left : buffer->width0;
+
+      assert(offset <= buffer->width0 && size <= buffer->width0 - offset);
+      pipe->buffer_subdata(pipe, buffer,
+                           PIPE_MAP_WRITE | (pDstBox ? PIPE_MAP_DISCARD_RANGE : PIPE_MAP_DISCARD_WHOLE_RESOURCE),
+                           offset, size, data);
+      return;
    }
-   assert(map);
-   if (map) {
-      enum pipe_format source = pDstResource->buffer ? PIPE_FORMAT_NONE :
-         FormatCompressedSource(pDstResource->Format, dst_resource->format);
-      for (int z = 0; z < box.depth; ++z) {
-         uint8_t *dst = (uint8_t*)map + z*transfer->layer_stride;
-         const uint8_t *src = (const uint8_t*)pSysMemUP + z*DepthPitch;
-         if (source != PIPE_FORMAT_NONE) {
-            util_format_translate(dst_resource->format, dst, transfer->stride,
-                                  0, 0, source, src, RowPitch, 0, 0,
-                                  box.width, box.height);
-            continue;
-         }
-         util_copy_rect(dst,
-                        dst_resource->format,
-                        transfer->stride,
-                        0, 0, box.width, box.height,
-                        src,
-                        RowPitch,
-                        0, 0);
-      }
-      if (!pDstResource->buffer &&
-          DepthStencilLayoutDiffers(dst_resource->format)) {
-         ConvertDepthStencilLayout(map, transfer->stride, transfer->layer_stride,
-                                   box.width, box.height, box.depth, false);
-      }
-      if (pDstResource->buffer) {
-         pipe_buffer_unmap(pipe, transfer);
-      } else {
-         pipe_texture_unmap(pipe, transfer);
-      }
+
+   for (unsigned i = 0; i < PlaneCount(pDstResource); ++i) {
+      const Plane plane = GetPlane(pDstResource, i);
+      unsigned level;
+      struct pipe_box box;
+
+      subResourceBox(plane.resource, DstSubResource, &level, &box);
+      if (pDstBox)
+         PlaneBox(&plane, pDstBox, DstSubResource / (plane.resource->last_level + 1), &box);
+      const unsigned discard = !pDstBox && plane.resource->last_level == 0 && plane.resource->array_size <= 1 ?
+         PIPE_MAP_DISCARD_WHOLE_RESOURCE : PIPE_MAP_DISCARD_RANGE;
+      WriteTexture(pipe, plane.resource, pDstResource->Format, level, &box, discard,
+                   data, RowPitch, DepthPitch);
+      data += (size_t)RowPitch * box.height;
    }
 }

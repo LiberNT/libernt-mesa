@@ -66,6 +66,12 @@
 
 #define LP_MAX_SAMPLES 8
 
+/**
+ * A forced sample count rasterizes more samples than a resource stores.
+ */
+#define LP_MAX_RASTER_SAMPLES 16
+#define LP_RASTER_MASKS (LP_MAX_RASTER_SAMPLES / 4)
+
 #define LP_MAX_THREADS 32
 
 

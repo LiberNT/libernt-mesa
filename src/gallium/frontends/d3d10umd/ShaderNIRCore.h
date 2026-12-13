@@ -9,6 +9,7 @@
 #define SHADER_NIR_CORE_H
 
 #include "DriverIncludes.h"
+#include "ShaderNIR.h"
 
 #include <vkd3d_shader.h>
 
@@ -19,8 +20,7 @@
 #define D3D10UMD_DESC_SET_SAMPLER     2u
 #define D3D10UMD_DESC_SET_UAV         3u
 #define D3D10UMD_DESC_SET_UAV_COUNTER 4u
-
-#define D3D10UMD_UAV_COUNTER_IMAGE_BASE 8u
+#define D3D10UMD_DESC_SET_PARAMETER   5u
 
 bool
 ShaderNIRIsDxil(const UINT *pShaderCode);
@@ -31,6 +31,7 @@ ShaderNIRWrapDxbc(const UINT *pShaderCode,
                   const D3D10DDIARG_SIGNATURE_ENTRY *in_entries, UINT in_count,
                   const D3D10DDIARG_SIGNATURE_ENTRY *out_entries, UINT out_count,
                   const D3D10DDIARG_SIGNATURE_ENTRY *patch_entries, UINT patch_count,
+                  const struct shader_streams *streams,
                   struct vkd3d_shader_code *dxbc);
 
 bool
@@ -47,15 +48,36 @@ ShaderNIRCompileSpirv(const struct vkd3d_shader_code *dxbc,
                       const struct vkd3d_shader_resource_binding *bindings, unsigned binding_count,
                       const struct vkd3d_shader_uav_counter_binding *uav_counters, unsigned uav_counter_count,
                       const struct vkd3d_shader_push_constant_buffer *push_constants, unsigned push_constant_count,
+                      const struct shader_streams *streams,
                       struct vkd3d_shader_code *spirv);
+
+struct shader_signatures
+{
+   const D3D10DDIARG_SIGNATURE_ENTRY *inputs;
+   unsigned input_count;
+   const D3D10DDIARG_SIGNATURE_ENTRY *outputs;
+   unsigned output_count;
+   struct shader_streams streams;
+};
+
+void
+ShaderNIRMapOutputs(nir_shader *nir, const struct shader_signatures *signatures,
+                    uint8_t slots[D3D10UMD_MAX_STREAMS][D3D10UMD_MAX_STREAM_REGISTERS]);
 
 nir_shader *
 ShaderNIRFromSpirv(struct pipe_screen *screen,
                    mesa_shader_stage stage,
                    const struct vkd3d_shader_code *spirv,
+                   const struct shader_signatures *signatures,
                    uint8_t vs_input_driver_loc[PIPE_MAX_ATTRIBS],
                    unsigned *num_vs_inputs,
-                   unsigned uav_counter_image_base);
+                   unsigned uav_counter_image_base,
+                   unsigned uav_counter_buffers);
+
+void
+ShaderNIRSetTessellationModes(nir_shader *nir,
+                              unsigned tess_output_prim,
+                              unsigned tess_partitioning);
 
 void
 ShaderNIRFinalize(struct pipe_screen *screen,

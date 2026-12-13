@@ -46,16 +46,17 @@ TAG(do_block_4)(struct lp_rasterizer_task *task,
                 int x, int y,
                 const int64_t *c)
 {
-   static_assert(LP_MAX_SAMPLES <= 8, "Code below assumes max of 8 samples");
+   static_assert(LP_RASTER_MASKS == 4, "Code below assumes max of 16 samples");
 #ifndef MULTISAMPLE
-   uint64_t mask[2] = { 0xffff, 0 };
+   unsigned mask = 0xffff;
 #else
-   uint64_t mask[2] = { UINT64_MAX, UINT64_MAX };
+   uint64_t mask[LP_RASTER_MASKS];
+   lp_rast_fill_sample_mask(task->scene, 0xffff, mask);
 #endif
 
    for (unsigned j = 0; j < NR_PLANES; j++) {
 #ifndef MULTISAMPLE
-      mask[0] &= ~build_mask_linear_32(
+      mask &= ~build_mask_linear_32(
          (int32_t)((c[j] - 1) >> FIXED_ORDER),
          -plane[j].dcdx,
          plane[j].dcdy);
@@ -75,8 +76,13 @@ TAG(do_block_4)(struct lp_rasterizer_task *task,
 
    /* Now pass to the shader:
     */
-   if (mask[0] | mask[1])
+#ifndef MULTISAMPLE
+   if (mask)
+      lp_rast_shade_quads_mask(task, &tri->inputs, x, y, mask);
+#else
+   if (mask[0] | mask[1] | mask[2] | mask[3])
       lp_rast_shade_quads_mask_sample(task, &tri->inputs, x, y, mask);
+#endif
 }
 
 

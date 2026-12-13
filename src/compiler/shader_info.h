@@ -483,6 +483,13 @@ typedef struct shader_info {
          bool uses_sample_shading:1;
 
          /**
+          * With sample shading, the position is the pixel's centre and the
+          * input sample mask holds all covered samples (D3D).
+          */
+         bool frag_coord_at_center:1;
+         bool sample_mask_in_all_samples:1;
+
+         /**
           * Whether early fragment tests are enabled as defined by
           * ARB_shader_image_load_store.
           */

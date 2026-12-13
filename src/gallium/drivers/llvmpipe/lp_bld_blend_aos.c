@@ -387,7 +387,7 @@ lp_build_blend_aos(struct gallivm_state *gallivm,
                                          nr_channels);
 
       result = lp_build_blend(&bld.base,
-                              state->rgb_func,
+                              alpha_only ? state->alpha_func : state->rgb_func,
                               alpha_only ? state->alpha_src_factor : state->rgb_src_factor,
                               alpha_only ? state->alpha_dst_factor : state->rgb_dst_factor,
                               src,

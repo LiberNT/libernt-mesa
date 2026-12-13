@@ -721,6 +721,7 @@ fetch_instanced(struct gallivm_state *gallivm,
                 const struct util_format_description *format_desc,
                 struct lp_type vs_type,
                 LLVMValueRef vb_stride,
+                LLVMValueRef src_offset,
                 LLVMValueRef map_ptr,
                 LLVMValueRef buffer_size_adj,
                 LLVMValueRef *inputs,
@@ -731,13 +732,15 @@ fetch_instanced(struct gallivm_state *gallivm,
    LLVMValueRef zero = LLVMConstNull(i32_t);
    LLVMBuilderRef builder = gallivm->builder;
    LLVMValueRef stride, buffer_overflowed, aos, index_valid;
+   LLVMValueRef present[TGSI_NUM_CHANNELS];
    unsigned i;
 
    aosf_t = lp_build_vec_type(gallivm, lp_float32_vec4_type());
    aosi_t = lp_build_vec_type(gallivm, lp_int32_vec4_type());
 
-   /* This mul can overflow. Wraparound is ok. */
+   /* These can overflow. Wraparound is ok. */
    stride = LLVMBuildMul(builder, vb_stride, index, "");
+   stride = LLVMBuildAdd(builder, stride, src_offset, "");
 
    buffer_overflowed = LLVMBuildICmp(builder, LLVMIntUGE,
                                      stride, buffer_size_adj,
@@ -760,7 +763,12 @@ fetch_instanced(struct gallivm_state *gallivm,
                                  stride, zero, zero,
                                  NULL);
 
+   /* channels that the format lacks keep their defaults */
+   for (i = 0; i < TGSI_NUM_CHANNELS; i++)
+      present[i] = format_desc->swizzle[i] <= PIPE_SWIZZLE_W ? zero : LLVMConstAllOnes(i32_t);
    index_valid = lp_build_broadcast(gallivm, aosi_t, index_valid);
+   index_valid = LLVMBuildOr(builder, index_valid,
+                             LLVMConstVector(present, TGSI_NUM_CHANNELS), "");
    aos = LLVMBuildBitCast(builder, aos, aosi_t, "");
    aos = LLVMBuildAnd(builder, aos, index_valid, "");
    aos = LLVMBuildBitCast(builder, aos, aosf_t, "");
@@ -779,6 +787,7 @@ fetch_vector(struct gallivm_state *gallivm,
              const struct util_format_description *format_desc,
              struct lp_type vs_type,
              LLVMValueRef vb_stride,
+             LLVMValueRef src_offset,
              LLVMValueRef map_ptr,
              LLVMValueRef buffer_size_adj,
              LLVMValueRef *inputs,
@@ -793,10 +802,12 @@ fetch_vector(struct gallivm_state *gallivm,
    lp_build_context_init(&blduivec, gallivm, lp_uint_type(vs_type));
 
    vb_stride = lp_build_broadcast_scalar(&blduivec, vb_stride);
+   src_offset = lp_build_broadcast_scalar(&blduivec, src_offset);
    buffer_size_adj = lp_build_broadcast_scalar(&blduivec, buffer_size_adj);
 
-   /* This mul can overflow. Wraparound is ok. */
+   /* These can overflow. Wraparound is ok. */
    offset = lp_build_mul(&blduivec, vb_stride, indices);
+   offset = LLVMBuildAdd(builder, offset, src_offset, "");
 
    valid_mask = lp_build_compare(gallivm, blduivec.type,
                                  PIPE_FUNC_LESS, offset, buffer_size_adj);
@@ -835,8 +846,10 @@ fetch_vector(struct gallivm_state *gallivm,
                                    lp_build_vec_type(gallivm, vs_type), "");
    }
 
-   /* out-of-bound fetches return all zeros */
-   for (i = 0; i < format_desc->nr_channels; i++) {
+   /* out-of-bound fetches return zeros for the channels of the format */
+   for (i = 0; i < TGSI_NUM_CHANNELS; i++) {
+      if (format_desc->swizzle[i] > PIPE_SWIZZLE_W)
+         continue;
       inputs[i] = LLVMBuildBitCast(builder, inputs[i], blduivec.vec_type, "");
       inputs[i] = LLVMBuildAnd(builder, inputs[i], valid_mask, "");
       inputs[i] = LLVMBuildBitCast(builder, inputs[i],
@@ -1821,14 +1834,12 @@ draw_llvm_generate(struct draw_llvm *llvm, struct draw_llvm_variant *variant)
     */
    for (j = 0; j < key->nr_vertex_elements; ++j) {
       LLVMValueRef vb_buffer_offset, buffer_size, temp_ptr;
-      LLVMValueRef vb_info, vbuffer_ptr, buf_offset, ofbit;
+      LLVMValueRef vb_info, vbuffer_ptr, ofbit;
       struct pipe_vertex_element *velem = &key->vertex_element[j];
       LLVMValueRef vb_index =
          lp_build_const_int32(gallivm, velem->vertex_buffer_index);
       LLVMValueRef bsize = lp_build_const_int32(gallivm,
                                                 util_format_get_blocksize(velem->src_format));
-      LLVMValueRef src_offset = lp_build_const_int32(gallivm,
-                                                     velem->src_offset);
       LLVMValueRef src_stride = lp_build_const_int32(gallivm,
                                                      velem->src_stride);
       struct lp_build_if_state if_ctx;
@@ -1847,15 +1858,12 @@ draw_llvm_generate(struct draw_llvm *llvm, struct draw_llvm_variant *variant)
           * always overflow later automatically without having to keep ofbit.
           * Overflows (with normal wraparound) doing the actual offset
           * calculation should be ok, just not for the buffer size calc.
-          * It would also be possible to detect such overflows and return
-          * zeros if that happens, but this would be more complex.
           */
-         buf_offset = lp_build_add(&bld, vb_buffer_offset, src_offset);
          tmp = lp_build_sub(&bld, bsize, bld.one);
          buffer_size_adj[j] = lp_build_usub_overflow(gallivm, buffer_size, tmp,
                                                      &ofbit);
          buffer_size_adj[j] = lp_build_usub_overflow(gallivm, buffer_size_adj[j],
-                                                     buf_offset, &ofbit);
+                                                     vb_buffer_offset, &ofbit);
 
          /*
           * We can't easily set fake vertex buffers outside the generated code.
@@ -1878,12 +1886,13 @@ draw_llvm_generate(struct draw_llvm *llvm, struct draw_llvm_variant *variant)
                                              lp_build_const_int32(gallivm,
                                                                   velem->instance_divisor),
                                              "instance_divisor");
-            instance_index[j] = lp_build_uadd_overflow(gallivm, system_values.base_instance,
-                                                       current_instance, &ofbit);
+            instance_index[j] = LLVMBuildAdd(builder, system_values.base_instance,
+                                             current_instance, "");
          }
 
          buffer_size_adj[j] = LLVMBuildSelect(builder, ofbit, bld.zero,
                                               buffer_size_adj[j], "");
+         ofbit = LLVMBuildICmp(builder, LLVMIntEQ, buffer_size_adj[j], bld.zero, "");
 
          LLVMTypeRef byte_type = LLVMInt8TypeInContext(context);
          LLVMTypeRef byte_ptr_type = LLVMPointerType(byte_type, 0);
@@ -1895,7 +1904,7 @@ draw_llvm_generate(struct draw_llvm *llvm, struct draw_llvm_variant *variant)
          }
          lp_build_else(&if_ctx);
          {
-            map_ptr[j] = LLVMBuildGEP2(builder, byte_type, map_ptr[j], &buf_offset, 1, "");
+            map_ptr[j] = LLVMBuildGEP2(builder, byte_type, map_ptr[j], &vb_buffer_offset, 1, "");
             LLVMBuildStore(builder, map_ptr[j], temp_ptr);
          }
          lp_build_endif(&if_ctx);
@@ -1906,8 +1915,8 @@ draw_llvm_generate(struct draw_llvm *llvm, struct draw_llvm_variant *variant)
                             lp_build_const_int32(gallivm, j),
                             vb_index, vb_stride[j]);
             lp_build_printf(gallivm,
-                            "   vb_buffer_offset = %u, src_offset = %u, buf_offset = %u\n",
-                            vb_buffer_offset, src_offset, buf_offset);
+                            "   vb_buffer_offset = %u, src_offset = %u\n",
+                            vb_buffer_offset, lp_build_const_int32(gallivm, velem->src_offset));
             lp_build_printf(gallivm, "   buffer size = %u, blocksize = %u\n",
                             buffer_size, bsize);
             lp_build_printf(gallivm, "   instance_id = %u\n", system_values.instance_id);
@@ -2001,12 +2010,16 @@ draw_llvm_generate(struct draw_llvm *llvm, struct draw_llvm_variant *variant)
             }
          } else if (velem->instance_divisor) {
             fetch_instanced(gallivm, format_desc, vs_type,
-                            vb_stride[j], map_ptr[j],
+                            vb_stride[j],
+                            lp_build_const_int32(gallivm, velem->src_offset),
+                            map_ptr[j],
                             buffer_size_adj[j],
                             inputs[j], instance_index[j]);
          } else {
             fetch_vector(gallivm, format_desc, vs_type,
-                         vb_stride[j], map_ptr[j],
+                         vb_stride[j],
+                         lp_build_const_int32(gallivm, velem->src_offset),
+                         map_ptr[j],
                          buffer_size_adj[j],
                          inputs[j], true_index_array);
          }

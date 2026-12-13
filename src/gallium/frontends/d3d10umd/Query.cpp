@@ -111,13 +111,19 @@ QueryStream(D3D10DDI_QUERY query)
 
 
 static bool
+QueryHasBegin(const Query *pQuery)
+{
+   return pQuery->Type != D3D10DDI_QUERY_EVENT && pQuery->Type != D3D10DDI_QUERY_TIMESTAMP;
+}
+
+
+static bool
 QueryEmulated(const Device *pDevice, unsigned pipe_type)
 {
    switch (pipe_type) {
    case PIPE_QUERY_PIPELINE_STATISTICS:
       return !pDevice->screen->caps.query_pipeline_statistics;
    case PIPE_QUERY_SO_STATISTICS:
-      return true;
    case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
       return !pDevice->screen->caps.query_so_overflow;
    default:
@@ -244,6 +250,13 @@ QueryBegin(D3D10DDI_HDEVICE hDevice,   // IN
    Query *pQuery = CastQuery(hQuery);
    struct pipe_query *state = CastPipeQuery(hQuery);
 
+   /* The runtime passes every call through, but the pipe queries only count correctly in begin/end pairs. */
+   if (pQuery->begun) {
+      QueryEnd(hDevice, hQuery);
+   }
+   assert(!pQuery->begun);
+   pQuery->begun = QueryHasBegin(pQuery);
+
    if (state) {
       assert(pQuery->pipe_type < PIPE_QUERY_TYPES);
       pipe->begin_query(pipe, state);
@@ -282,6 +295,12 @@ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
    struct pipe_context *pipe = pDevice->pipe;
    Query *pQuery = CastQuery(hQuery);
    struct pipe_query *state = pQuery->handle;
+
+   if (!pQuery->begun && QueryHasBegin(pQuery)) {
+      QueryBegin(hDevice, hQuery);
+   }
+   assert(pQuery->begun == QueryHasBegin(pQuery));
+   pQuery->begun = false;
 
    pQuery->SeqNo = ++pDevice->LastEmittedQuerySeqNo;
    pQuery->GetDataCount = 0;

@@ -204,8 +204,10 @@ draw_destroy(struct draw_context *draw)
    for (unsigned i = 0; i < 2; i++) {
       for (unsigned j = 0; j < 2; j++) {
          for (unsigned k = 0; k < 2; k++) {
-            if (draw->rasterizer_no_cull[i][j][k]) {
-               pipe->delete_rasterizer_state(pipe, draw->rasterizer_no_cull[i][j][k]);
+            for (unsigned l = 0; l < 2; l++) {
+               if (draw->rasterizer_no_cull[i][j][k][l]) {
+                  pipe->delete_rasterizer_state(pipe, draw->rasterizer_no_cull[i][j][k][l]);
+               }
             }
          }
       }
@@ -1016,7 +1018,11 @@ void *
 draw_get_rasterizer_no_cull(struct draw_context *draw,
                              const struct pipe_rasterizer_state *base_rast)
 {
-   if (!draw->rasterizer_no_cull[base_rast->scissor][base_rast->flatshade][base_rast->rasterizer_discard]) {
+   const bool whole_pixels = base_rast->multisample && base_rast->line_whole_pixels;
+   void **handle = &draw->rasterizer_no_cull[base_rast->scissor][base_rast->flatshade]
+                                            [base_rast->rasterizer_discard][whole_pixels];
+
+   if (!*handle) {
       /* create now */
       struct pipe_context *pipe = draw->pipe;
       struct pipe_rasterizer_state rast;
@@ -1029,11 +1035,37 @@ draw_get_rasterizer_no_cull(struct draw_context *draw,
       rast.half_pixel_center = draw->rasterizer->half_pixel_center;
       rast.bottom_edge_rule = draw->rasterizer->bottom_edge_rule;
       rast.clip_halfz = draw->rasterizer->clip_halfz;
+      rast.multisample = whole_pixels;
+      rast.line_whole_pixels = whole_pixels;
 
-      draw->rasterizer_no_cull[base_rast->scissor][base_rast->flatshade][base_rast->rasterizer_discard] =
-         pipe->create_rasterizer_state(pipe, &rast);
+      *handle = pipe->create_rasterizer_state(pipe, &rast);
    }
-   return draw->rasterizer_no_cull[base_rast->scissor][base_rast->flatshade][base_rast->rasterizer_discard];
+   return *handle;
+}
+
+
+/**
+ * Do primitives of this mode reach the rasterizer as lines, after the last
+ * shader stage and the fill mode?
+ */
+bool
+draw_rasterizes_lines(const struct draw_context *draw, enum mesa_prim mode)
+{
+   if (draw->gs.geometry_shader)
+      mode = draw->gs.geometry_shader->output_primitive;
+   else if (draw->tes.tess_eval_shader)
+      mode = get_tes_output_prim(draw->tes.tess_eval_shader);
+
+   switch (u_reduced_prim(mode)) {
+   case MESA_PRIM_LINES:
+      return true;
+   case MESA_PRIM_TRIANGLES:
+      return draw->rasterizer &&
+             (draw->rasterizer->fill_front == PIPE_POLYGON_MODE_LINE ||
+              draw->rasterizer->fill_back == PIPE_POLYGON_MODE_LINE);
+   default:
+      return false;
+   }
 }
 
 

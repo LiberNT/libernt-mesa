@@ -108,11 +108,14 @@ struct lp_setup_context
    unsigned rasterizer_discard:1;
    unsigned permit_linear_rasterizer:1;
    unsigned multisample:1;
+   unsigned whole_pixels:1;     /**< lines cover all samples of a pixel */
+   unsigned sample_coverage:1;  /**< each sample is tested for coverage */
    unsigned rectangular_lines:1;
    unsigned cullmode:2; /**< PIPE_FACE_x */
    unsigned bottom_edge_rule:1;
    unsigned sample_locations_enabled:1;
-   float pixel_offset;
+   float pixel_offset;   /**< for the interpolation coefficients */
+   float raster_offset;  /**< for the edges */
    float line_width;
    float point_size;
    int8_t psize_slot;
@@ -315,6 +318,11 @@ static inline bool
 lp_setup_zero_sample_mask(struct lp_setup_context *setup)
 {
    uint32_t sample_mask = setup->fs.current.jit_context.sample_mask;
+
+   /* The mask selects target samples, and the shader runs without any. */
+   if (setup->fb.forced_samples)
+      return false;
+
    return sample_mask == 0 ||
           (!setup->multisample && (sample_mask & 1) == 0);
 }
