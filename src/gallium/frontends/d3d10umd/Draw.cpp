@@ -344,7 +344,8 @@ static void
 CountDraw(Device *pDevice, unsigned count, unsigned instances)
 {
    uint64_t primitives =
-      (uint64_t)u_decomposed_prims_for_vertices(pDevice->primitive, count) * instances;
+      (uint64_t)(pDevice->primitive == MESA_PRIM_PATCHES ? count / pDevice->patch_vertices :
+                 u_decomposed_prims_for_vertices(pDevice->primitive, count)) * instances;
 
    pDevice->ia_vertices += (uint64_t)count * instances;
    pDevice->ia_primitives += primitives;

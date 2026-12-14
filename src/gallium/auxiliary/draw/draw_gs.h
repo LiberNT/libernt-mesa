@@ -37,6 +37,8 @@
 
 struct draw_context;
 
+#define DRAW_GS_MAX_INPUT_VERTICES 32
+
 #if DRAW_LLVM_AVAILABLE
 struct draw_gs_llvm_variant;
 
@@ -44,13 +46,13 @@ struct draw_gs_llvm_variant;
  * Structure holding the inputs to the geometry shader. It uses SOA layout.
  * The dimensions are as follows:
  * - maximum number of vertices for a geometry shader input primitive
- *   (6 for triangle_adjacency)
+ *   (6 for triangle_adjacency, 32 for patches)
  * - maximum number of attributes for each vertex
  * - four channels per each attribute (x,y,z,w)
  * - number of input primitives equal to the SOA vector length
  */
 struct draw_gs_inputs {
-   float data[6][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS];
+   float data[DRAW_GS_MAX_INPUT_VERTICES][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS];
 };
 #endif
 
