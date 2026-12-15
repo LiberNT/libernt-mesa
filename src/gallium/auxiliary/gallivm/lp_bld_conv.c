@@ -247,6 +247,83 @@ lp_build_float_to_half(struct gallivm_state *gallivm,
 
 
 /**
+ * Converts float32 or float64 to int16 half-float, rounding to nearest even,
+ * without the f16c instructions or a compiler runtime call.
+ */
+LLVMValueRef
+lp_build_float_to_half_rtne(struct gallivm_state *gallivm,
+                            LLVMValueRef src)
+{
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMTypeRef src_type = LLVMTypeOf(src);
+   bool is_vector = LLVMGetTypeKind(src_type) == LLVMVectorTypeKind;
+   unsigned length = is_vector ? LLVMGetVectorSize(src_type) : 1;
+   LLVMTypeRef elem_type = is_vector ? LLVMGetElementType(src_type) : src_type;
+   struct lp_type f32_type = lp_type_float_vec(32, 32 * length);
+   struct lp_type i32_type = lp_type_int_vec(32, 32 * length);
+   struct lp_type i16_type = lp_type_int_vec(16, 16 * length);
+   LLVMTypeRef f32_vec_type = lp_build_vec_type(gallivm, f32_type);
+   LLVMTypeRef i32_vec_type = lp_build_vec_type(gallivm, i32_type);
+   LLVMValueRef bits, abs, sign, magic, denorm, odd, normal, nan, special, result;
+
+#define CONST_I32(x) lp_build_const_int_vec(gallivm, i32_type, (x))
+
+   if (LLVMGetTypeKind(elem_type) == LLVMDoubleTypeKind) {
+      /* Round to odd first, so that rounding twice gives the same result as rounding once */
+      struct lp_type f64_type = lp_type_float_vec(64, 64 * length);
+      struct lp_type i64_type = lp_type_int_vec(64, 64 * length);
+      LLVMTypeRef i64_vec_type = lp_build_vec_type(gallivm, i64_type);
+      LLVMValueRef abs_mask = lp_build_const_int_vec(gallivm, i64_type, INT64_MAX);
+      LLVMValueRef single = LLVMBuildFPTrunc(builder, src, f32_vec_type, "");
+      LLVMValueRef back = LLVMBuildFPExt(builder, single, lp_build_vec_type(gallivm, f64_type), "");
+      LLVMValueRef inexact = LLVMBuildFCmp(builder, LLVMRealONE, back, src, "");
+      LLVMValueRef src_abs = LLVMBuildAnd(builder, LLVMBuildBitCast(builder, src, i64_vec_type, ""), abs_mask, "");
+      LLVMValueRef back_abs = LLVMBuildAnd(builder, LLVMBuildBitCast(builder, back, i64_vec_type, ""), abs_mask, "");
+      LLVMValueRef step = LLVMBuildSelect(builder, LLVMBuildICmp(builder, LLVMIntUGT, src_abs, back_abs, ""),
+                                          CONST_I32(1), CONST_I32(-1), "");
+      LLVMValueRef even;
+
+      bits = LLVMBuildBitCast(builder, single, i32_vec_type, "");
+      even = LLVMBuildICmp(builder, LLVMIntEQ, LLVMBuildAnd(builder, bits, CONST_I32(1), ""), CONST_I32(0), "");
+      bits = LLVMBuildSelect(builder, LLVMBuildAnd(builder, inexact, even, ""),
+                             LLVMBuildAdd(builder, bits, step, ""), bits, "");
+   } else {
+      assert(LLVMGetTypeKind(elem_type) == LLVMFloatTypeKind);
+      bits = LLVMBuildBitCast(builder, src, i32_vec_type, "");
+   }
+
+   abs = LLVMBuildAnd(builder, bits, CONST_I32(0x7fffffff), "");
+   sign = LLVMBuildAnd(builder, LLVMBuildLShr(builder, bits, CONST_I32(16), ""), CONST_I32(0x8000), "");
+
+   /* Adding 0.5 leaves a half denormal, rounded by the FPU, in the low mantissa bits */
+   magic = CONST_I32(126 << 23);
+   denorm = LLVMBuildFAdd(builder, LLVMBuildBitCast(builder, abs, f32_vec_type, ""),
+                          LLVMBuildBitCast(builder, magic, f32_vec_type, ""), "");
+   denorm = LLVMBuildSub(builder, LLVMBuildBitCast(builder, denorm, i32_vec_type, ""), magic, "");
+
+   /* Rebias the exponent and round: a tie goes up only when the result is odd */
+   odd = LLVMBuildAnd(builder, LLVMBuildLShr(builder, abs, CONST_I32(13), ""), CONST_I32(1), "");
+   normal = LLVMBuildAdd(builder, abs, CONST_I32(0xfff - (112 << 23)), "");
+   normal = LLVMBuildLShr(builder, LLVMBuildAdd(builder, normal, odd, ""), CONST_I32(13), "");
+
+   nan = LLVMBuildAnd(builder, LLVMBuildLShr(builder, abs, CONST_I32(13), ""), CONST_I32(0x3ff), "");
+   nan = LLVMBuildOr(builder, nan, CONST_I32(0x7e00), "");
+   special = LLVMBuildSelect(builder, LLVMBuildICmp(builder, LLVMIntUGT, abs, CONST_I32(0x7f800000), ""),
+                             nan, CONST_I32(0x7c00), "");
+
+   result = LLVMBuildSelect(builder, LLVMBuildICmp(builder, LLVMIntULT, abs, CONST_I32(113 << 23), ""),
+                            denorm, normal, "");
+   result = LLVMBuildSelect(builder, LLVMBuildICmp(builder, LLVMIntUGE, abs, CONST_I32(143 << 23), ""),
+                            special, result, "");
+   result = LLVMBuildOr(builder, result, sign, "");
+
+#undef CONST_I32
+
+   return LLVMBuildTrunc(builder, result, lp_build_vec_type(gallivm, i16_type), "");
+}
+
+
+/**
  * Special case for converting clamped IEEE-754 floats to unsigned norms.
  *
  * The mathematical voodoo below may seem excessive but it is actually
