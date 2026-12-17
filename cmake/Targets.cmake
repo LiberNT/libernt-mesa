@@ -2021,7 +2021,7 @@ target_compile_options(wgl PRIVATE
 )
 
 # mesa_gallium
-add_library(mesa_gallium SHARED EXCLUDE_FROM_ALL)
+add_library(mesa_gallium ${mesa_driver_type} EXCLUDE_FROM_ALL)
 mesa_target_defaults(mesa_gallium)
 target_sources(mesa_gallium PRIVATE
     "${PROJECT_SOURCE_DIR}/src/gallium/targets/wgl/wgl.c"
@@ -2190,6 +2190,7 @@ if(MESA_LLVMPIPE)
     )
 endif()
 set_target_properties(mesa_gallium PROPERTIES PREFIX "" LINKER_LANGUAGE CXX)
+if(NOT MESA_SWCORE)
 
 # opengl32
 add_library(opengl32 SHARED EXCLUDE_FROM_ALL)
@@ -2269,6 +2270,7 @@ if(MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64" OR MESA_P
     )
 endif()
 set_target_properties(opengl32 PROPERTIES PREFIX "" LINKER_LANGUAGE CXX)
+endif()
 
 # mesa_util_clflush
 if(MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64")

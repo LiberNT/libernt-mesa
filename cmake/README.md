@@ -109,6 +109,74 @@ ARM64 and AMD64 LLVM backends are selected from LLVM's CMake package. LiberNT
 Release builds disable assertions; non-Release parent builds retain them while
 still compiling optimized Mesa binaries.
 
+## Standalone BasicRender prefab (amd64)
+
+Run these commands in the Mesa checkout. `LNT` and `SDK` are absolute paths
+to a configured LiberNT Clang tree and its amd64 build directory. The
+`softgpu_sdk` target exports the Windows import libraries and builds the shader
+translator. It does not build Mesa. Use a matching ABI throughout.
+
+```sh
+export CCACHE_DISABLE=1
+ninja -C "$SDK" softgpu_sdk
+```
+
+Use static Windows LLVM 22.1.8 (X86, RTTI enabled, exceptions disabled)
+and DirectX-Headers v1.619.1. The Vulkan headers come from Mesa. The tested
+archives and SHA-256 values are:
+
+- `llvm-project-22.1.8.src.tar.xz`: `922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888`
+- `DirectX-Headers` tag `v1.619.1` tar.gz: `6193774904c940eebb9b0c51b816b93dd776cfeb25a951f0f4a58f22387e5008`
+
+With both archives extracted in `build/deps`, build LLVM once (or set
+`LLVM_ROOT` to a compatible installation and `LLVM_LICENSE` to its license).
+Apply the SDK patch once to fresh LLVM sources.
+
+```sh
+llvm="$PWD/build/deps/llvm-project-22.1.8.src"
+LLVM_LICENSE="$llvm/llvm/LICENSE.TXT"
+LLVM_ROOT="$PWD/build/llvm-install-amd64"
+patch -d "$llvm" -p1 -i "$LNT/submodules/llvm-reactos-sdk.patch"
+cmake -S "$llvm/llvm" -B build/llvm-amd64 -G Ninja \
+  -DLIBERNT_BUILD_DIR="$SDK" -C cmake/softgpu-sdk.cmake \
+  -DCMAKE_INSTALL_PREFIX="$LLVM_ROOT" -DCMAKE_TRY_COMPILE_TARGET_TYPE=EXECUTABLE \
+  -DLLVM_HOST_TRIPLE=x86_64-w64-mingw32 -DLLVM_DEFAULT_TARGET_TRIPLE=x86_64-w64-mingw32 \
+  -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_TARGET_ARCH=x86_64 \
+  -DLLVM_ENABLE_RTTI=ON -DLLVM_ENABLE_EH=OFF -DLLVM_ENABLE_ASSERTIONS=OFF \
+  -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+  -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_FFI=OFF -DLLVM_INCLUDE_TESTS=OFF \
+  -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+  -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_TOOLS=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build build/llvm-amd64
+cmake --install build/llvm-amd64
+```
+
+The shared profile excludes hardware WGL drivers and translation backends.
+Use a separate, normal profile for hardware. For a size comparison, first
+configure with `MESA_SWCORE=OFF` and build `softgpud3d softgpud3d12
+vulkan_lvp lvp_icd mesa_gallium`, then switch it on in the same build tree.
+
+```sh
+cmake -S . -B build/amd64 -G Ninja \
+  -DLIBERNT_BUILD_DIR="$SDK" -C cmake/softgpu-sdk.cmake \
+  -DMESA_LLVM_ROOT="$LLVM_ROOT" -DMESA_LLVM_LICENSE="$LLVM_LICENSE" \
+  -DMESA_DIRECTX_HEADERS_ROOT="$PWD/build/deps/DirectX-Headers-1.619.1" \
+  -DMESA_SWCORE=ON -DMESA_PREFAB_RELEASE=26.2.2-local
+ninja -C build/amd64 softgpu_prefab
+cmake -S "$LNT" -B "$SDK" \
+  -DMESA_LLVMPIPE_PAYLOAD="$PWD/build/amd64/libernt-mesa-llvmpipe-26.2.2-local-amd64.zip"
+ninja -C "$SDK" liberntimg
+```
+
+The ZIP contains `payload.json`, licenses, the four entry DLLs, `mesa_swcore.dll`
+and `lvp_icd.json`. Keep the unstripped `build/amd64/softgpu` files and map for
+diagnostics. The PE forwarders preserve each public DEF; only the WGL entry
+imports the private process/thread callback. Do not install individual DLLs.
+With the normal `SOFTGPU_D3D_PAYLOAD` option, a `swcore-v1` archive stages
+the entire set and removes the old MSI from the generated first-boot list.
+Check `d3dkmt_apitest soft_core`, `d3dkmt_apitest soft_icd`,
+`d3d12_apitest tier_dispatch` and `vulkan-1_apitest software_present` in the guest.
+
 ## Maintaining the port
 
 `Targets.cmake` contains explicit source lists, per-target includes/options,
