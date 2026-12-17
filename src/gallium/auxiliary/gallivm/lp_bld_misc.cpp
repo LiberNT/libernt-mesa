@@ -317,10 +317,20 @@ void
 lp_build_fill_mattrs(std::vector<std::string> &MAttrs)
 {
 
-#if DETECT_ARCH_ARM
+#if DETECT_ARCH_ARM || DETECT_ARCH_AARCH64
    /* llvm-3.3+ implements sys::getHostCPUFeatures for Arm,
     * which allows us to enable/disable code generation based
     * on the results of cpuid on these architectures.
+    *
+    * AArch64 is included as well. The CPU model selected from the
+    * MIDR (for example cortex-a720 on CIX P1) enables features
+    * such as SVE/SVE2 that the operating system may keep disabled
+    * or that the core may not implement at all. Without the
+    * negative attributes returned here, LLVM emits them based on
+    * the CPU model alone and the process dies on the first such
+    * instruction. On Windows LLVM asks the OS through
+    * IsProcessorFeaturePresent() for every one of these features,
+    * so unsupported ones come back as "-<feature>".
     */
    #if LLVM_VERSION_MAJOR >= 19
       /* llvm-19+ returns StringMap from getHostCPUFeatures.
