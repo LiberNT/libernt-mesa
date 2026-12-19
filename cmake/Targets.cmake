@@ -1678,6 +1678,9 @@ if(MESA_V3D)
     )
 endif()
 if(MESA_LLVMPIPE)
+    if(MESA_ARCH STREQUAL "arm64ec")
+        target_link_libraries(gallium PRIVATE kernelbase)
+    endif()
     target_include_directories(gallium PRIVATE
         "${MESA_LLVM_ROOT}/include"
     )

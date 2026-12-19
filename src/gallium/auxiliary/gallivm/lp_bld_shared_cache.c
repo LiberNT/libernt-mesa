@@ -1010,7 +1010,15 @@ lp_elf_link(const struct lp_elf_parsed *elf,
    if (pic_only) {
       image = (uint8_t *)calloc(1, alloc_size);
    } else {
+#if DETECT_ARCH_ARM64EC
+      MEM_EXTENDED_PARAMETER parameter = {0};
+      parameter.Type = MemExtendedParameterAttributeFlags;
+      parameter.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+      image = VirtualAlloc2(GetCurrentProcess(), NULL, alloc_size, MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE, &parameter, 1);
+#else
       image = (uint8_t *)VirtualAlloc(NULL, alloc_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#endif
    }
    if (!image)
       goto fail;
@@ -1207,7 +1215,7 @@ lp_try_open_from_dir(struct lp_shared_cache *cache,
    }
    size_t file_size = (size_t)file_size_li.QuadPart;
 
-   HANDLE hMap = CreateFileMappingW(hFile, NULL, PAGE_EXECUTE_READ, 0, 0, NULL);
+   HANDLE hMap = DETECT_ARCH_ARM64EC ? NULL : CreateFileMappingW(hFile, NULL, PAGE_EXECUTE_READ, 0, 0, NULL);
    bool exec_mapping = true;
    if (!hMap) {
       exec_mapping = false;
@@ -1407,6 +1415,9 @@ lp_init_driver_key(struct lp_shared_cache *cache)
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, build_tag, sizeof(build_tag));
    _mesa_blake3_update(&ctx, &machine, sizeof(machine));
+#if DETECT_ARCH_ARM64EC
+   _mesa_blake3_update(&ctx, "arm64ec", sizeof("arm64ec"));
+#endif
    _mesa_blake3_update(&ctx, &ptr_size, sizeof(ptr_size));
    _mesa_blake3_update(&ctx, &orc_flag, sizeof(orc_flag));
    _mesa_blake3_update(&ctx, &gallivm_perf, sizeof(gallivm_perf));
@@ -1603,7 +1614,9 @@ lp_shared_cache_store(struct lp_shared_cache *cache,
    bool need_runtime = false;
    bool stored = false;
 
-   if (lp_elf_link(&elf, true, &pic_image, &pic_size, &need_runtime,
+   /* Direct section views lack the EC code attribute needed for indirect calls. */
+   if (!DETECT_ARCH_ARM64EC &&
+       lp_elf_link(&elf, true, &pic_image, &pic_size, &need_runtime,
                    num_entries, entry_sym_idx, hdr.entry_offsets)) {
       hdr.kind = LP_SHCACHE_KIND_DIRECT_EXEC;
       hdr.payload_offset = LP_SHCACHE_PAGE_SIZE;
