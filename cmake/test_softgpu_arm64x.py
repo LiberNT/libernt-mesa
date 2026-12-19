@@ -1,32 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""Check the SDK selection and both views of an unstripped ARM64X prefab."""
+"""Check both views of an unstripped ARM64X prefab."""
 
 import re
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 
 class Arm64X(unittest.TestCase):
-    def test_sdk(self):
-        with tempfile.TemporaryDirectory() as directory:
-            sdk = Path(directory)
-            libs = sdk / "submodules/softgpu-sdk"
-            libs.mkdir(parents=True)
-            (libs / "libsynchronization.a").touch()
-            check = sdk / "check.cmake"
-            check.write_text('include("${profile}")\n'
-                             'message("${MESA_ARCH}:${REACTOS_SDK_ARCH}:${REACTOS_SDK_TRIPLE}")\n')
-            for runtime, expected in (("ON", "arm64ec:arm64ec:arm64ec-w64-mingw32"),
-                                      ("OFF", "arm64:aarch64:aarch64-w64-mingw32")):
-                (sdk / "CMakeCache.txt").write_text(f"ARCH:STRING=arm64\nARM64EC_RUNTIME:BOOL={runtime}\n")
-                profile = Path(__file__).with_name("softgpu-sdk.cmake").resolve()
-                result = subprocess.run(["cmake", f"-DLIBERNT_BUILD_DIR={sdk}", f"-Dprofile={profile}",
-                                         "-P", check], capture_output=True, text=True, check=True)
-                self.assertIn(expected, result.stderr)
-
     def test_lavapipe(self):
         symbols = subprocess.check_output(["llvm-nm", hybrid / "mesa_swcore.dll"], text=True)
         for name in ("CreateInstance", "DestroyInstance", "GetInstanceProcAddr", "CreateDevice"):

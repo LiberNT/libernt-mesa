@@ -3,8 +3,8 @@
 This build compiles the vendored Mesa 26.2.2 Windows WGL and Lavapipe
 configurations directly with CMake. Configuration, compilation, generator
 execution and incremental rebuilds do not invoke or read another build
-system's metadata. LiberNT uses this project for i386, AMD64, ARM64 and
-ARM64EC.
+system's metadata. LiberNT uses this project for i386, AMD64, ARM64,
+ARM64EC and RISC-V64.
 
 | Architecture | Option disabled | `ENABLE_MESA_LLVMPIPE=ON` |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ ARM64EC.
 | AMD64 | Softpipe | LLVMpipe in the same ICD |
 | ARM64 | V3D + VC4 + Softpipe | V3D + VC4 + LLVMpipe in the same ICD |
 | ARM64EC | V3D + VC4 + Softpipe | LLVMpipe in the shared software profile |
+| RISC-V64 | Softpipe | LLVMpipe in the shared software profile |
 
 The native ARM64 WGL target links V3D and VC4, both LiberNT D3DKMT winsyses,
 the Broadcom compiler and versioned V3D support libraries. The i386 target
@@ -176,6 +177,23 @@ With the normal `SOFTGPU_D3D_PAYLOAD` option, a `swcore-v1` archive stages
 the entire set and removes the old MSI from the generated first-boot list.
 Check `d3dkmt_apitest soft_core`, `d3dkmt_apitest soft_icd`,
 `d3d12_apitest tier_dispatch` and `vulkan-1_apitest software_present` in the guest.
+
+### RISC-V64 shared package
+
+Use the `softgpu_sdk` target of a Clang `riscv64` build. Follow the
+standalone steps above in separate RISC-V64 build and installation
+directories, substituting these LLVM settings:
+
+```sh
+-DLLVM_HOST_TRIPLE=riscv64-w64-mingw32 -DLLVM_DEFAULT_TARGET_TRIPLE=riscv64-w64-mingw32 \
+-DLLVM_TARGETS_TO_BUILD=RISCV -DLLVM_TARGET_ARCH=riscv64
+```
+
+Use the same SDK for LLVM and Mesa. The profile reads `OARCH` from the
+OS build and selects `lp64`, `medany` and `-mno-relax`. Gallivm uses
+ORC JIT on this target. Run `python3 cmake/test_softgpu_sdk.py` to check
+target selection without a cross build. Pass the `-riscv64.zip` produced
+by `softgpu_prefab` to `MESA_LLVMPIPE_PAYLOAD` in the OS build.
 
 ### ARM64X shared package
 
