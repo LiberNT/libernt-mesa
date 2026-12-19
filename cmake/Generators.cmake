@@ -245,19 +245,15 @@ mesa_generate(
         "${PROJECT_SOURCE_DIR}/src/util/format/u_format_parse.py"
         "${Python3_EXECUTABLE}"
 )
-# This vendored snapshot has no Mesa .git directory to poll on every build.
-mesa_generate(
-    OUTPUT
-        "${PROJECT_BINARY_DIR}/src/git_sha1.h"
+add_custom_target(mesa_git_sha1
+    BYPRODUCTS "${PROJECT_BINARY_DIR}/src/git_sha1.h"
     COMMAND
         "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/bin/git_sha1_gen.py"
         "--output"
         "${PROJECT_BINARY_DIR}/src/git_sha1.h"
-    DEPENDS
-        "${PROJECT_SOURCE_DIR}/bin/git_sha1_gen.py"
-        "${Python3_EXECUTABLE}"
-)
+    VERBATIM)
+list(APPEND MESA_GENERATED_OUTPUTS "${PROJECT_BINARY_DIR}/src/git_sha1.h")
 mesa_generate(
     OUTPUT
         "${PROJECT_BINARY_DIR}/src/compiler/builtin_types.h"

@@ -191,7 +191,7 @@ target_sources(lavapipe_st PRIVATE
     "${PROJECT_BINARY_DIR}/src/gallium/frontends/lavapipe/lvp_entrypoints.c"
     "${PROJECT_BINARY_DIR}/src/gallium/frontends/lavapipe/lvp_drirc.c")
 
-add_library(vulkan_lvp SHARED EXCLUDE_FROM_ALL)
+add_library(vulkan_lvp ${mesa_driver_type} EXCLUDE_FROM_ALL)
 mesa_vulkan_target_defaults(vulkan_lvp)
 target_compile_definitions(vulkan_lvp PRIVATE GALLIUM_LLVMPIPE)
 target_include_directories(vulkan_lvp PRIVATE "${PROJECT_SOURCE_DIR}/src/gallium/drivers")

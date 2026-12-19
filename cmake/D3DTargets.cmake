@@ -106,7 +106,7 @@ set_target_properties(rpi5vc4d3d PROPERTIES
 endif()
 
 if(MESA_LIBERNT_SOURCE_DIR)
-    add_library(softgpud3d SHARED EXCLUDE_FROM_ALL
+    add_library(softgpud3d ${mesa_driver_type} EXCLUDE_FROM_ALL
         ${_mesa_d3d10umd_sources}
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderNIR.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/targets/d3d10umd/d3d10_softgpu.c"
@@ -190,10 +190,14 @@ if(MESA_LIBERNT_SOURCE_DIR)
         LINKER_LANGUAGE CXX
         RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/src/gallium/targets/d3d10umd")
 
-    add_library(softgpud3d12 SHARED EXCLUDE_FROM_ALL
-        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Debug.cpp"
-        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Format.cpp"
-        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderNIR.cpp"
+    if(NOT MESA_SWCORE)
+        set(_mesa_d3d12_common
+            "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Debug.cpp"
+            "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Format.cpp"
+            "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderNIR.cpp")
+    endif()
+    add_library(softgpud3d12 ${mesa_driver_type} EXCLUDE_FROM_ALL
+        ${_mesa_d3d12_common}
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d12umd/sgd12_device.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d12umd/sgd12_resource.cpp"
         "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d12umd/sgd12_pipeline.cpp"
