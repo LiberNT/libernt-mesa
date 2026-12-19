@@ -6,13 +6,10 @@ execution and incremental rebuilds do not invoke or read another build
 system's metadata. LiberNT uses this project for i386, AMD64, ARM64,
 ARM64EC and RISC-V64.
 
-| Architecture | Option disabled | `ENABLE_MESA_LLVMPIPE=ON` |
-| --- | --- | --- |
-| i386 | V3D + Softpipe | LLVMpipe in the shared software profile |
-| AMD64 | Softpipe | LLVMpipe in the same ICD |
-| ARM64 | V3D + VC4 + Softpipe | V3D + VC4 + LLVMpipe in the same ICD |
-| ARM64EC | V3D + VC4 + Softpipe | LLVMpipe in the shared software profile |
-| RISC-V64 | Softpipe | LLVMpipe in the shared software profile |
+The BasicRender profile builds LLVMpipe and Lavapipe into `mesa_swcore.dll`
+for each of these targets. ARM64EC supplies the second ABI of an ARM64X
+package rather than a separate ZIP. The normal WGL profile remains available
+for hardware drivers and standalone builds.
 
 The native ARM64 WGL target links V3D and VC4, both LiberNT D3DKMT winsyses,
 the Broadcom compiler and versioned V3D support libraries. The i386 target
@@ -40,11 +37,11 @@ in. Regenerate it with a Linux meson build of this tree
 
 ## LiberNT build
 
-Use the existing `MESA_GALLIUM_FROM_SOURCE` and `ENABLE_MESA_LLVMPIPE` options
-and `mesa_gallium` / `mesa-llvmpipe` targets. Release optimization, assertion
-settings, the separate Release KMT/zlib build, static C++ runtime linking,
-DLL staging, stripping, and image registration are retained. The nested
-ARM64EC and i386 builds use the same CMake entry point.
+`MESA_GALLIUM_FROM_SOURCE` builds the `mesa_gallium` target independently.
+For BasicRender set both `ENABLE_MESA_LLVMPIPE` and `MESA_LLVMPIPE_FROM_SOURCE`
+to `ON` and build `mesa-llvmpipe`. The nested ARM64EC and i386 builds use
+the same CMake entry point. With only `ENABLE_MESA_LLVMPIPE` enabled,
+LiberNT consumes an archive instead of compiling LLVM and Mesa for BasicRender.
 
 Required host tools are CMake 3.24+, Ninja, Python 3.8+ with Mako, packaging and
 PyYAML, Bison 2.7+, and Flex. Compilers must be llvm-mingw Clang for Windows.
@@ -53,10 +50,9 @@ LiberNT build. Standalone CMake uses the standard `BISON_EXECUTABLE`,
 `FLEX_EXECUTABLE`, and `Python3_EXECUTABLE` variables. macOS's system Bison is
 older than required; the LiberNT integration also searches Homebrew's Bison.
 
-The native CMake external build directory is `mesa-source/cmake-build` for all
-architectures. WGL and Lavapipe share that build directory. Optional LLVM,
-Vulkan-loader, Vulkan-Headers and DirectX-Headers dependencies use the separate
-`mesa-llvmpipe` work directory.
+The hardware ICD builds under `mesa-source/cmake-build`. The shared software
+profile builds under `submodules/mesa-llvmpipe/softgpu-build` and needs
+`glslangValidator`. LiberNT builds its own Vulkan loader for each ABI.
 
 ## Parallel builds
 
@@ -112,6 +108,11 @@ still compiling optimized Mesa binaries.
 
 ## Standalone BasicRender prefab (amd64)
 
+This target builds the render side of the
+[LiberNT graphics architecture](https://github.com/LiberNT/LiberNT/pull/2043)
+led by [EARZU CHAN](https://github.com/EarzuChan). BasicDisplay owns scanout.
+The Direct3D compositor and applications use BasicRender for software rendering.
+
 Run these commands in the Mesa checkout. `LNT` and `SDK` are absolute paths
 to a configured LiberNT Clang tree and its amd64 build directory. The
 `softgpu_sdk` target exports the Windows import libraries and builds the shader
@@ -165,7 +166,7 @@ cmake -S . -B build/amd64 -G Ninja \
   -DMESA_SWCORE=ON -DMESA_PREFAB_RELEASE=26.2.2-local
 ninja -C build/amd64 softgpu_prefab
 cmake -S "$LNT" -B "$SDK" \
-  -DMESA_LLVMPIPE_PAYLOAD="$PWD/build/amd64/libernt-mesa-llvmpipe-26.2.2-local-amd64.zip"
+  -DMESA_LLVMPIPE_PAYLOAD="$PWD/build/amd64/libernt-basicrender-26.2.2-local-amd64.zip"
 ninja -C "$SDK" liberntimg
 ```
 
@@ -173,8 +174,11 @@ The ZIP contains `payload.json`, licenses, the four entry DLLs, `mesa_swcore.dll
 and `lvp_icd.json`. Keep the unstripped `build/amd64/softgpu` files and map for
 diagnostics. The PE forwarders preserve each public DEF; only the WGL entry
 imports the private process/thread callback. Do not install individual DLLs.
-With the normal `SOFTGPU_D3D_PAYLOAD` option, a `swcore-v1` archive stages
-the entire set and removes the old MSI from the generated first-boot list.
+For distribution use the `basicrender-<release>` tag and one
+`libernt-basicrender-<release>-<arch>.zip` per ABI. `MESA_PREFAB_RELEASE`
+identifies this set independently of the Mesa and LLVM versions in the manifest.
+Do not reuse the legacy `mesa-llvmpipe-*` release or produce an MSI.
+LiberNT stages a `swcore-v1` archive as one system component at image build time.
 Check `d3dkmt_apitest soft_core`, `d3dkmt_apitest soft_icd`,
 `d3d12_apitest tier_dispatch` and `vulkan-1_apitest software_present` in the guest.
 

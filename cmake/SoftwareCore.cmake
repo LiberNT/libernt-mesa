@@ -108,7 +108,7 @@ endif()
 set(MESA_PREFAB_RELEASE "${MESA_VERSION}-local" CACHE STRING "BasicRender prefab release")
 set(MESA_LLVM_LICENSE "" CACHE FILEPATH "License from the LLVM sources used for this build")
 set(MESA_DIRECTX_LICENSE "${MESA_DIRECTX_HEADERS_ROOT}/LICENSE" CACHE FILEPATH "DirectX-Headers license")
-set(_sw_zip "${PROJECT_BINARY_DIR}/libernt-mesa-llvmpipe-${MESA_PREFAB_RELEASE}-${MESA_ARCH}.zip")
+set(_sw_zip "${PROJECT_BINARY_DIR}/libernt-basicrender-${MESA_PREFAB_RELEASE}-${MESA_ARCH}.zip")
 add_custom_target(softgpu_prefab
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/bin/softgpu_prefab.py"
         --output "${_sw_zip}" --release "${MESA_PREFAB_RELEASE}" --arch "${MESA_ARCH}"
