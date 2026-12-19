@@ -253,7 +253,7 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
       goto no_st_ctx;
 
    ctx->st->frontend_context = (void *) ctx;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    ctx->st->ctx->Extensions.WIN_swap_hint = true;
 #endif
 

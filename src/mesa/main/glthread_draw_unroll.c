@@ -103,7 +103,7 @@
    UBYTE_TO_FLOAT(((x) >> 24) & 0xff) \
 }
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 #define TEMPLATE_FUNC1(t, src, type, dst, conv) \
    static void GLAPIENTRY _mesa_wrapped_VertexAttrib##t##1##src(GLuint index, type *v) \
    { \

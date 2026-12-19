@@ -42,7 +42,7 @@
 
 #include <dcomp.h>
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 extern "C" {
 #include "winddk_compat.h"
 #include <d3dkmthk.h>
@@ -89,7 +89,7 @@ struct wsi_win32_image {
       int bmp_row_pitch;
       void *ppvBits;
    } sw;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    struct {
       D3DKMT_HANDLE resource;
       D3DKMT_HANDLE allocation;
@@ -127,14 +127,14 @@ struct wsi_win32_swapchain {
    VkExtent2D                 extent;
    HWND wnd;
    HDC chain_dc;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    bool use_kmt_flip;
    bool alpha_premultiplied;
 #endif
    struct wsi_win32_image     images[0];
 };
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 typedef HRESULT (WINAPI *PFN_DWMP_DX_PUBLISH_WINDOW_SURFACE)(
    HWND Window, LUID AdapterLuid, HANDLE SharedSurface,
    UINT Width, UINT Height, HANDLE ReleaseEvent, DWORD Flags);
@@ -388,7 +388,7 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
        */
       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
    } else {
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
       caps->surfaceCapabilities.minImageCount = wsi_vk_kmt_ready() ? 3 : 1;
 #else
       caps->surfaceCapabilities.minImageCount = 1;
@@ -600,7 +600,7 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
    const VkPresentModeKHR *array;
    size_t array_size;
    if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
       if (wsi_vk_kmt_ready()) {
          array = present_modes_dxgi;
          array_size = ARRAY_SIZE(present_modes_dxgi);
@@ -766,7 +766,7 @@ wsi_win32_image_init(VkDevice device_h,
 
    if (chain->dxgi)
       return VK_SUCCESS;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    if (image->kmt.shared_handle != NULL)
       return VK_SUCCESS;
 #endif
@@ -810,7 +810,7 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
    if(image->sw.bmp)
       DeleteObject(image->sw.bmp);
    wsi_destroy_image(&chain->base, &image->base);
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    if (image->kmt.release_event) {
       (void)WaitForSingleObject(image->kmt.release_event, 100);
       CloseHandle(image->kmt.release_event);
@@ -974,7 +974,7 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
 
    /* acquire timeout has to be explicitly handled for sw wsi */
    if (!chain->dxgi) {
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
       if (chain->use_kmt_flip) {
          mtx_lock(&chain->acquire_mutex);
          for (uint32_t i = 0; i < chain->base.image_count; ++i) {
@@ -1109,7 +1109,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    if (chain->dxgi)
       return wsi_win32_queue_present_dxgi(chain, image, damage);
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    if (image->kmt.shared_handle != NULL && g_wsi_vk_kmt.publish_fn != NULL) {
       if (!IsWindow(chain->wnd) || IsIconic(chain->wnd) || !IsWindowVisible(chain->wnd)) {
          wsi_win32_set_image_idle(chain, image);
@@ -1279,7 +1279,7 @@ wsi_win32_surface_create_swapchain(
                         wsi->dxgi.dcomp &&
                         wsi->wsi->win32.get_d3d12_command_queue;
    chain->extent = create_info->imageExtent;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    chain->alpha_premultiplied =
       (create_info->compositeAlpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
    if (!supports_dxgi &&
@@ -1335,7 +1335,7 @@ wsi_win32_surface_create_swapchain(
 
       chain->base.image_count++;
    }
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    if (num_images > 0 && chain->images[0].kmt.shared_handle != NULL)
       chain->use_kmt_flip = true;
 #endif

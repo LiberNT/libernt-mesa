@@ -38,7 +38,7 @@
 #include "v3d_screen.h"
 #include "v3d_context.h"
 #include "v3d_resource.h"
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 #include "broadcom/common/v3d_d3dkmt.h"
 #include "v3d/d3dkmt/v3d_d3dkmt_public.h"
 #endif
@@ -150,7 +150,7 @@ v3d_resource_bo_alloc(struct v3d_resource *rsc)
         return true;
 }
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 static void
 v3d_resource_transfer_flush_region(struct pipe_context *pctx,
                                    struct pipe_transfer *ptrans,
@@ -205,7 +205,7 @@ v3d_resource_transfer_unmap(struct pipe_context *pctx,
                 free(trans->map);
         }
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         v3d_resource_transfer_flush_region(pctx, ptrans, &ptrans->box);
 #endif
         pipe_resource_reference(&ptrans->resource, NULL);
@@ -261,7 +261,7 @@ struct v3d_resource_identity {
         bool compute_written;
         bool graphics_written;
         uint64_t writes;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         bool external_updates_tracked;
 #endif
         uint32_t initialized_buffers;
@@ -306,7 +306,7 @@ v3d_resource_get_identity(const struct v3d_resource *rsc)
                 .compute_written = rsc->compute_written,
                 .graphics_written = rsc->graphics_written,
                 .writes = rsc->writes,
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
                 .external_updates_tracked = rsc->external_updates_tracked,
 #endif
                 .initialized_buffers = rsc->initialized_buffers,
@@ -325,7 +325,7 @@ v3d_resource_set_identity(struct v3d_resource *rsc,
         rsc->compute_written = identity->compute_written;
         rsc->graphics_written = identity->graphics_written;
         rsc->writes = identity->writes;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         rsc->external_updates_tracked = identity->external_updates_tracked;
 #endif
         rsc->initialized_buffers = identity->initialized_buffers;
@@ -399,7 +399,7 @@ v3d_resource_rotate_identities(struct pipe_context *pctx,
 }
 #endif
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 static bool
 v3d_preserve_and_rename_busy_buffer(struct v3d_context *v3d,
                                     struct v3d_resource *rsc,
@@ -542,7 +542,7 @@ v3d_resource_transfer_map(struct pipe_context *pctx,
                 usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
         }
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         if (v3d_preserve_and_rename_busy_buffer(v3d, rsc, usage))
                 usage |= PIPE_MAP_UNSYNCHRONIZED;
 #endif
@@ -1358,13 +1358,13 @@ v3d_update_shadow_texture(struct pipe_context *pctx,
 
         if (shadow->writes == orig->writes &&
             (orig->bo->private
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
              || orig->external_updates_tracked
 #endif
             ))
                 return;
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         /* Untracked shared textures may have new writes in the CPU cache. */
         if (!orig->bo->private && !orig->external_updates_tracked &&
             v3d_d3dkmt_bo_mark_external_dirty(v3d->screen->fd, orig->bo->handle) != 0)
@@ -1504,7 +1504,7 @@ static const struct u_transfer_vtbl transfer_vtbl = {
         .resource_destroy         = v3d_resource_destroy,
         .transfer_map             = v3d_resource_transfer_map,
         .transfer_unmap           = v3d_resource_transfer_unmap,
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         .transfer_flush_region    = v3d_resource_transfer_flush_region,
 #else
         .transfer_flush_region    = u_default_transfer_flush_region,
@@ -1514,7 +1514,7 @@ static const struct u_transfer_vtbl transfer_vtbl = {
         .get_stencil              = v3d_resource_get_stencil,
 };
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 static void
 v3d_resource_changed(struct pipe_screen *pscreen, struct pipe_resource *prsc)
 {
@@ -1541,7 +1541,7 @@ v3d_resource_screen_init(struct pipe_screen *pscreen)
         pscreen->resource_from_handle = v3d_resource_from_handle;
         pscreen->resource_get_handle = v3d_resource_get_handle;
         pscreen->resource_get_param = v3d_resource_get_param;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         pscreen->resource_changed = v3d_resource_changed;
 #endif
         pscreen->resource_destroy = u_transfer_helper_resource_destroy;
@@ -1560,7 +1560,7 @@ v3d_resource_context_init(struct pipe_context *pctx)
         pctx->texture_unmap = u_transfer_helper_transfer_unmap;
         pctx->buffer_subdata = u_default_buffer_subdata;
         pctx->texture_subdata = v3d_texture_subdata;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         pctx->resource_copy_region = v3d_resource_copy_region;
 #else
         pctx->resource_copy_region = util_resource_copy_region;

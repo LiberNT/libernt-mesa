@@ -344,7 +344,7 @@ void
 thrd_exit(int res)
 {
     _endthreadex((unsigned)res);
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
     __builtin_unreachable();
 #endif
 }

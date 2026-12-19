@@ -76,7 +76,7 @@ struct v3d_resource {
          * rendering.
          */
         uint64_t writes;
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
         /* The WGL consumer notifies each completed external publication. */
         bool external_updates_tracked;
 #endif
