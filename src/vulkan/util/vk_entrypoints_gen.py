@@ -59,10 +59,13 @@ extern "C" {
  * On MSVC, weak symbols are not well supported, so we use the functionally
  * equivalent /alternatename.
  */
-#if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
-#define VK_ENTRY_WEAK __attribute__ ((weak))
+#if defined(__arm64ec__) && !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
+/* The undecorated ARM64EC alias is itself weak and loses to the NULL fallback. */
+#define VK_ENTRY_WEAK(name) __asm__("#" #name) __attribute__ ((weak))
+#elif !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
+#define VK_ENTRY_WEAK(name) __attribute__ ((weak))
 #else
-#define VK_ENTRY_WEAK
+#define VK_ENTRY_WEAK(name)
 #endif
 
 /* On Unix, we explicitly declare the symbols as hidden, as -fvisibility=hidden
@@ -98,7 +101,7 @@ extern const struct vk_device_entrypoint_table ${tmpl_prefix}_device_entrypoints
 #ifdef ${e.guard}
   % endif
   % for p in physical_device_prefixes:
-  VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) VK_ENTRY_WEAK VK_ENTRY_HIDDEN;
+  VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) VK_ENTRY_WEAK(${p}_${e.name}) VK_ENTRY_HIDDEN;
   % endfor
   % if e.guard is not None:
 #endif // ${e.guard}
@@ -110,7 +113,7 @@ extern const struct vk_device_entrypoint_table ${tmpl_prefix}_device_entrypoints
 #ifdef ${e.guard}
   % endif
   % for p in physical_device_prefixes:
-  VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) VK_ENTRY_WEAK VK_ENTRY_HIDDEN;
+  VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) VK_ENTRY_WEAK(${p}_${e.name}) VK_ENTRY_HIDDEN;
   % endfor
   % if e.guard is not None:
 #endif // ${e.guard}
@@ -122,7 +125,7 @@ extern const struct vk_device_entrypoint_table ${tmpl_prefix}_device_entrypoints
 #ifdef ${e.guard}
   % endif
   % for p in device_prefixes:
-  VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) VK_ENTRY_WEAK VK_ENTRY_HIDDEN;
+  VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) VK_ENTRY_WEAK(${p}_${e.name}) VK_ENTRY_HIDDEN;
   % endfor
 
   % if tmpl_prefix:
