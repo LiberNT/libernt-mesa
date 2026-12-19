@@ -114,7 +114,7 @@ DrvGetProcAddress(
    if (!stw_dev)
       return NULL;
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
    if (strcmp(lpszProc, "glAddSwapHintRectWIN") == 0)
       return (PROC)stw_AddSwapHintRectWIN;
 #endif

@@ -789,7 +789,7 @@ vc4_resource_from_handle(struct pipe_screen *pscreen,
                                slice->stride);
                 goto fail;
         } else if (!rsc->tiled) {
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
                 /* Explicit WGL publications must use the GPU tile-buffer
                  * path, whose raster pitch is aligned to four pixels. */
                 if ((usage & PIPE_HANDLE_USAGE_EXPLICIT_FLUSH) &&

@@ -30,7 +30,7 @@
 #include "v3d_context.h"
 #include "broadcom/common/v3d_tiling.h"
 #include "broadcom/common/v3d_tfu.h"
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 #include "v3d/d3dkmt/v3d_d3dkmt_public.h"
 #endif
 
@@ -1238,7 +1238,7 @@ v3d_sand30_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
         return;
 }
 
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
 void
 v3d_resource_copy_region(struct pipe_context *pctx,
                          struct pipe_resource *dst, unsigned dst_level,

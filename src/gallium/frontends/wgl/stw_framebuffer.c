@@ -133,7 +133,7 @@ stw_framebuffer_from_hwnd_hdc_locked(HWND hwnd, HDC hdc)
    struct stw_framebuffer *fb;
 
    for (fb = stw_dev->fb_head; fb != NULL; fb = fb->next)
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
       /* A cached window DC can be reassigned; only offscreen framebuffers
        * use HDC identity when there is no HWND. */
       if (hwnd ? fb->hWnd == hwnd : (!fb->hWnd && hdc && fb->hDC == hdc)) {
@@ -336,7 +336,7 @@ stw_call_window_proc(int nCode, WPARAM wParam, LPARAM lParam)
       else if (pParams->message == WM_DESTROY) {
          stw_lock_framebuffers(stw_dev);
          fb = stw_framebuffer_from_hwnd_hdc_locked( pParams->hwnd, NULL );
-#ifdef __REACTOS__
+#ifdef __LIBERNT__
          /* A window destroyed again from WM_DESTROY gets a second one; only the first drops the window's reference */
          if (fb && fb->window_destroyed) {
             stw_framebuffer_unlock(fb);

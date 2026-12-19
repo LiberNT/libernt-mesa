@@ -340,7 +340,7 @@ LPJit::LPJit() :jit_dylib_count(0) {
    lljit = ExitOnErr(
       LLJITBuilder()
          .setJITTargetMachineBuilder(std::move(JTMB))
-#if defined(__REACTOS__) && DETECT_ARCH_RISCV64 == 1
+#if defined(__LIBERNT__) && DETECT_ARCH_RISCV64 == 1
          .setPlatformSetUp(setUpInactivePlatform)
 #endif
 #ifdef USE_JITLINK
@@ -392,7 +392,7 @@ llvm::orc::JITTargetMachineBuilder LPJit::create_jtdb() {
 #  else
    JITTargetMachineBuilder JTMB((Triple("i686-pc-win32-elf")));
 #  endif
-#elif defined(__REACTOS__) && DETECT_ARCH_RISCV64 == 1
+#elif defined(__LIBERNT__) && DETECT_ARCH_RISCV64 == 1
    JITTargetMachineBuilder JTMB((Triple("riscv64-pc-win32-elf")));
 #else
    /*
