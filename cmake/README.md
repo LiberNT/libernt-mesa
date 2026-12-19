@@ -8,10 +8,10 @@ ARM64EC.
 
 | Architecture | Option disabled | `ENABLE_MESA_LLVMPIPE=ON` |
 | --- | --- | --- |
-| i386 | V3D + Softpipe | unsupported |
+| i386 | V3D + Softpipe | LLVMpipe in the shared software profile |
 | AMD64 | Softpipe | LLVMpipe in the same ICD |
 | ARM64 | V3D + VC4 + Softpipe | V3D + VC4 + LLVMpipe in the same ICD |
-| ARM64EC | V3D + VC4 + Softpipe | unsupported |
+| ARM64EC | V3D + VC4 + Softpipe | LLVMpipe in the shared software profile |
 
 The native ARM64 WGL target links V3D and VC4, both LiberNT D3DKMT winsyses,
 the Broadcom compiler and versioned V3D support libraries. The i386 target
@@ -176,6 +176,31 @@ With the normal `SOFTGPU_D3D_PAYLOAD` option, a `swcore-v1` archive stages
 the entire set and removes the old MSI from the generated first-boot list.
 Check `d3dkmt_apitest soft_core`, `d3dkmt_apitest soft_icd`,
 `d3d12_apitest tier_dispatch` and `vulkan-1_apitest software_present` in the guest.
+
+### ARM64X shared package
+
+Configure two Ninja builds of the same checkout with `MESA_SWCORE=ON` as
+above. Use the native ARM64 SDK and LLVM for one, the `_fex_arm64ec` SDK
+and matching ARM64EC LLVM for the other. The latter SDK reports `ARCH=arm64`
+with `ARM64EC_RUNTIME=ON`. Its target triple is `arm64ec-w64-mingw32`.
+
+```sh
+cmake -S . -B "$NATIVE" -DMESA_ARM64EC_BUILD_DIR="$EC"
+ninja -C "$NATIVE" softgpu_prefab
+python3 cmake/test_softgpu_arm64x.py "$NATIVE"
+```
+
+Use absolute paths and put `llvm-nm` and `llvm-readobj` on `PATH`. The
+native target builds both halves and links the core and all four entry DLLs
+under `arm64x/` before stripping and packaging. The ZIP still targets `arm64`.
+The EC build alone does not produce a distributable ZIP. The test checks
+the unstripped symbols and both export views, not just the PE machine field.
+
+Run the graphics tests as AMD64 applications on ARM64 as well as natively.
+Repeat `opengl32_apitest wgl_render` and `dxgi_apitest dwm_render` in new
+processes with `MESA_SHADER_CACHE_SHOW_STATS=true`. ARM64EC uses cached
+relocatable objects in EC-marked memory, not directly executable file
+views. Check for `reloc_hit` on repeat runs and verify the pixel results.
 
 ## Maintaining the port
 

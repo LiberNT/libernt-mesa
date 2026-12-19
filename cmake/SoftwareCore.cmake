@@ -60,6 +60,51 @@ add_custom_target(softgpu ALL DEPENDS ${_sw_entries} lvp_icd)
 install(TARGETS mesa_swcore ${_sw_entries} RUNTIME DESTINATION bin)
 install(FILES "${MESA_LAVAPIPE_MANIFEST}" DESTINATION bin)
 
+if(MESA_ARCH STREQUAL "arm64ec")
+    return()
+endif()
+
+set(MESA_ARM64EC_BUILD_DIR "" CACHE PATH "Matching ARM64EC softgpu build for an ARM64X prefab")
+set(_sw_package_target softgpu)
+set(_sw_package_drivers)
+if(MESA_ARM64EC_BUILD_DIR)
+    if(NOT MESA_ARCH STREQUAL "arm64" OR NOT CMAKE_GENERATOR STREQUAL "Ninja")
+        message(FATAL_ERROR "ARM64X packaging requires an ARM64 Ninja build")
+    endif()
+    load_cache("${MESA_ARM64EC_BUILD_DIR}" READ_WITH_PREFIX ec_
+        MESA_ARCH MESA_SWCORE CMAKE_HOME_DIRECTORY CMAKE_GENERATOR)
+    if(NOT ec_MESA_ARCH STREQUAL "arm64ec" OR NOT ec_MESA_SWCORE OR
+       NOT ec_CMAKE_HOME_DIRECTORY STREQUAL PROJECT_SOURCE_DIR OR NOT ec_CMAKE_GENERATOR STREQUAL "Ninja")
+        message(FATAL_ERROR "MESA_ARM64EC_BUILD_DIR must be an ARM64EC Ninja softgpu build of this source tree")
+    endif()
+    set(_sw_link "${MESA_LIBERNT_SOURCE_DIR}/sdk/tools/arm64x_link.py")
+    set(_sw_package_target softgpu_arm64x)
+    set(_sw_link_commands)
+    foreach(driver mesa_swcore ${_sw_entries})
+        get_target_property(name ${driver} OUTPUT_NAME)
+        if(NOT name)
+            set(name "${driver}")
+        endif()
+        set(_sw_hybrid "${PROJECT_BINARY_DIR}/arm64x/${name}.dll")
+        list(APPEND _sw_link_commands
+            COMMAND "${Python3_EXECUTABLE}" "${_sw_link}" --ninja "${CMAKE_MAKE_PROGRAM}"
+                --native-dir "${PROJECT_BINARY_DIR}" --native-target "softgpu/${name}.dll"
+                --ec-dir "${MESA_ARM64EC_BUILD_DIR}" --ec-target "softgpu/${name}.dll"
+                --output "${_sw_hybrid}")
+        list(APPEND _sw_package_drivers "${_sw_hybrid}")
+    endforeach()
+    add_custom_target(softgpu_arm64x
+        COMMAND "${CMAKE_COMMAND}" --build "${MESA_ARM64EC_BUILD_DIR}" --target softgpu
+        ${_sw_link_commands}
+        BYPRODUCTS ${_sw_package_drivers}
+        DEPENDS softgpu
+        VERBATIM)
+else()
+    foreach(driver mesa_swcore ${_sw_entries})
+        list(APPEND _sw_package_drivers "$<TARGET_FILE:${driver}>")
+    endforeach()
+endif()
+
 set(MESA_PREFAB_RELEASE "${MESA_VERSION}-local" CACHE STRING "BasicRender prefab release")
 set(MESA_LLVM_LICENSE "" CACHE FILEPATH "License from the LLVM sources used for this build")
 set(MESA_DIRECTX_LICENSE "${MESA_DIRECTX_HEADERS_ROOT}/LICENSE" CACHE FILEPATH "DirectX-Headers license")
@@ -69,9 +114,7 @@ add_custom_target(softgpu_prefab
         --output "${_sw_zip}" --release "${MESA_PREFAB_RELEASE}" --arch "${MESA_ARCH}"
         --llvm-version "${LLVM_PACKAGE_VERSION}" --llvm-license "${MESA_LLVM_LICENSE}"
         --directx-license "${MESA_DIRECTX_LICENSE}" --strip "${CMAKE_STRIP}"
-        --manifest "${MESA_LAVAPIPE_MANIFEST}" "$<TARGET_FILE:mesa_swcore>"
-        "$<TARGET_FILE:softgpud3d_entry>" "$<TARGET_FILE:softgpud3d12_entry>"
-        "$<TARGET_FILE:vulkan_lvp_entry>" "$<TARGET_FILE:mesa_gallium_entry>"
+        --manifest "${MESA_LAVAPIPE_MANIFEST}" ${_sw_package_drivers}
     BYPRODUCTS "${_sw_zip}"
-    DEPENDS softgpu
+    DEPENDS ${_sw_package_target}
     VERBATIM)
