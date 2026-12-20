@@ -176,8 +176,12 @@ lp_fence_signal(struct lp_fence *fence)
 bool
 lp_fence_signalled(struct lp_fence *f)
 {
-   if (f->type == LP_FENCE_TYPE_SW)
-      return f->count == f->rank;
+   if (f->type == LP_FENCE_TYPE_SW) {
+      mtx_lock(&f->mutex);
+      const bool done = f->count == f->rank;
+      mtx_unlock(&f->mutex);
+      return done;
+   }
 #ifdef HAVE_LIBDRM
    else {
       return sync_wait(f->sync_fd, 0) == 0;
