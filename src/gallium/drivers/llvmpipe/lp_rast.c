@@ -1266,6 +1266,11 @@ create_rast_threads(struct lp_rasterizer *rast)
 #endif
       if (thrd_success != u_thread_create(rast->threads + i, thread_function,
                                             (void *) &rast->tasks[i])) {
+         util_semaphore_destroy(&rast->tasks[i].work_ready);
+         util_semaphore_destroy(&rast->tasks[i].work_done);
+#ifdef _WIN32
+         util_semaphore_destroy(&rast->tasks[i].exited);
+#endif
          rast->num_threads = i; /* previous thread is max */
          break;
       }
@@ -1279,8 +1284,9 @@ create_rast_threads(struct lp_rasterizer *rast)
  * \param num_threads  number of rasterizer threads to create
  */
 struct lp_rasterizer *
-lp_rast_create(unsigned num_threads)
+lp_rast_create(unsigned *num_threads)
 {
+   const unsigned task_count = MAX2(1, *num_threads);
    struct lp_rasterizer *rast = CALLOC_STRUCT(lp_rasterizer);
    if (!rast) {
       goto no_rast;
@@ -1291,7 +1297,7 @@ lp_rast_create(unsigned num_threads)
       goto no_full_scenes;
    }
 
-   for (unsigned i = 0; i < MAX2(1, num_threads); i++) {
+   for (unsigned i = 0; i < task_count; i++) {
       struct lp_rasterizer_task *task = &rast->tasks[i];
       task->rast = rast;
       task->thread_index = i;
@@ -1302,11 +1308,14 @@ lp_rast_create(unsigned num_threads)
       }
    }
 
-   rast->num_threads = num_threads;
+   rast->num_threads = *num_threads;
 
    rast->no_rast = debug_get_bool_option("LP_NO_RAST", false);
 
    create_rast_threads(rast);
+   *num_threads = rast->num_threads;
+   for (unsigned i = MAX2(1, rast->num_threads); i < task_count; i++)
+      align_free(rast->tasks[i].thread_data.cache);
 
    /* for synchronizing rasterization threads */
    if (rast->num_threads > 0) {
@@ -1318,7 +1327,7 @@ lp_rast_create(unsigned num_threads)
    return rast;
 
 no_thread_data_cache:
-   for (unsigned i = 0; i < MAX2(1, rast->num_threads); i++) {
+   for (unsigned i = 0; i < task_count; i++) {
       if (rast->tasks[i].thread_data.cache) {
          align_free(rast->tasks[i].thread_data.cache);
       }
