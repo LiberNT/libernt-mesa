@@ -3,15 +3,13 @@
 This build compiles the vendored Mesa 26.2.2 Windows WGL and Lavapipe
 configurations directly with CMake. Configuration, compilation, generator
 execution and incremental rebuilds do not invoke or read another build
-system's metadata. LiberNT uses this project for i386, AMD64, ARM64 and
-ARM64EC.
+system's metadata. LiberNT uses this project for i386, AMD64, ARM64,
+ARM64EC and RISC-V64.
 
-| Architecture | Option disabled | `ENABLE_MESA_LLVMPIPE=ON` |
-| --- | --- | --- |
-| i386 | V3D + Softpipe | unsupported |
-| AMD64 | Softpipe | LLVMpipe in the same ICD |
-| ARM64 | V3D + VC4 + Softpipe | V3D + VC4 + LLVMpipe in the same ICD |
-| ARM64EC | V3D + VC4 + Softpipe | unsupported |
+The BasicRender profile builds LLVMpipe and Lavapipe into `mesa_swcore.dll`
+for each of these targets. ARM64EC supplies the second ABI of an ARM64X
+package rather than a separate ZIP. The normal WGL profile remains available
+for hardware drivers and standalone builds.
 
 The native ARM64 WGL target links V3D and VC4, both LiberNT D3DKMT winsyses,
 the Broadcom compiler and versioned V3D support libraries. The i386 target
@@ -39,11 +37,11 @@ in. Regenerate it with a Linux meson build of this tree
 
 ## LiberNT build
 
-Use the existing `MESA_GALLIUM_FROM_SOURCE` and `ENABLE_MESA_LLVMPIPE` options
-and `mesa_gallium` / `mesa-llvmpipe` targets. Release optimization, assertion
-settings, the separate Release KMT/zlib build, static C++ runtime linking,
-DLL staging, stripping, and image registration are retained. The nested
-ARM64EC and i386 builds use the same CMake entry point.
+`MESA_GALLIUM_FROM_SOURCE` builds the `mesa_gallium` target independently.
+For BasicRender set both `ENABLE_MESA_LLVMPIPE` and `MESA_LLVMPIPE_FROM_SOURCE`
+to `ON` and build `mesa-llvmpipe`. The nested ARM64EC and i386 builds use
+the same CMake entry point. With only `ENABLE_MESA_LLVMPIPE` enabled,
+LiberNT consumes an archive instead of compiling LLVM and Mesa for BasicRender.
 
 Required host tools are CMake 3.24+, Ninja, Python 3.8+ with Mako, packaging and
 PyYAML, Bison 2.7+, and Flex. Compilers must be llvm-mingw Clang for Windows.
@@ -52,10 +50,9 @@ LiberNT build. Standalone CMake uses the standard `BISON_EXECUTABLE`,
 `FLEX_EXECUTABLE`, and `Python3_EXECUTABLE` variables. macOS's system Bison is
 older than required; the LiberNT integration also searches Homebrew's Bison.
 
-The native CMake external build directory is `mesa-source/cmake-build` for all
-architectures. WGL and Lavapipe share that build directory. Optional LLVM,
-Vulkan-loader, Vulkan-Headers and DirectX-Headers dependencies use the separate
-`mesa-llvmpipe` work directory.
+The hardware ICD builds under `mesa-source/cmake-build`. The shared software
+profile builds under `submodules/mesa-llvmpipe/softgpu-build` and needs
+`glslangValidator`. LiberNT builds its own Vulkan loader for each ABI.
 
 ## Parallel builds
 
@@ -108,6 +105,124 @@ the matching Windows static LLVM 22 installation, and choose
 ARM64 and AMD64 LLVM backends are selected from LLVM's CMake package. LiberNT
 Release builds disable assertions; non-Release parent builds retain them while
 still compiling optimized Mesa binaries.
+
+## Standalone BasicRender prefab (amd64)
+
+This target builds the render side of the
+[LiberNT graphics architecture](https://github.com/LiberNT/LiberNT/pull/2043)
+led by [EARZU CHAN](https://github.com/EarzuChan). BasicDisplay owns scanout.
+The Direct3D compositor and applications use BasicRender for software rendering.
+
+Run these commands in the Mesa checkout. `LNT` and `SDK` are absolute paths
+to a configured LiberNT Clang tree and its amd64 build directory. The
+`softgpu_sdk` target exports the Windows import libraries and builds the shader
+translator. It does not build Mesa. Use a matching ABI throughout.
+
+```sh
+export CCACHE_DISABLE=1
+ninja -C "$SDK" softgpu_sdk
+```
+
+Use static Windows LLVM 22.1.8 (X86, RTTI enabled, exceptions disabled)
+and DirectX-Headers v1.619.1. The Vulkan headers come from Mesa. The tested
+archives and SHA-256 values are:
+
+- `llvm-project-22.1.8.src.tar.xz`: `922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888`
+- `DirectX-Headers` tag `v1.619.1` tar.gz: `6193774904c940eebb9b0c51b816b93dd776cfeb25a951f0f4a58f22387e5008`
+
+With both archives extracted in `build/deps`, build LLVM once (or set
+`LLVM_ROOT` to a compatible installation and `LLVM_LICENSE` to its license).
+Apply the SDK patch once to fresh LLVM sources.
+
+```sh
+llvm="$PWD/build/deps/llvm-project-22.1.8.src"
+LLVM_LICENSE="$llvm/llvm/LICENSE.TXT"
+LLVM_ROOT="$PWD/build/llvm-install-amd64"
+patch -d "$llvm" -p1 -i "$LNT/submodules/llvm-reactos-sdk.patch"
+cmake -S "$llvm/llvm" -B build/llvm-amd64 -G Ninja \
+  -DLIBERNT_BUILD_DIR="$SDK" -C cmake/softgpu-sdk.cmake \
+  -DCMAKE_INSTALL_PREFIX="$LLVM_ROOT" -DCMAKE_TRY_COMPILE_TARGET_TYPE=EXECUTABLE \
+  -DLLVM_HOST_TRIPLE=x86_64-w64-mingw32 -DLLVM_DEFAULT_TARGET_TRIPLE=x86_64-w64-mingw32 \
+  -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_TARGET_ARCH=x86_64 \
+  -DLLVM_ENABLE_RTTI=ON -DLLVM_ENABLE_EH=OFF -DLLVM_ENABLE_ASSERTIONS=OFF \
+  -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+  -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_FFI=OFF -DLLVM_INCLUDE_TESTS=OFF \
+  -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+  -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_TOOLS=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build build/llvm-amd64
+cmake --install build/llvm-amd64
+```
+
+The shared profile excludes hardware WGL drivers and translation backends.
+Use a separate, normal profile for hardware. For a size comparison, first
+configure with `MESA_SWCORE=OFF` and build `softgpud3d softgpud3d12
+vulkan_lvp lvp_icd mesa_gallium`, then switch it on in the same build tree.
+
+```sh
+cmake -S . -B build/amd64 -G Ninja \
+  -DLIBERNT_BUILD_DIR="$SDK" -C cmake/softgpu-sdk.cmake \
+  -DMESA_LLVM_ROOT="$LLVM_ROOT" -DMESA_LLVM_LICENSE="$LLVM_LICENSE" \
+  -DMESA_DIRECTX_HEADERS_ROOT="$PWD/build/deps/DirectX-Headers-1.619.1" \
+  -DMESA_SWCORE=ON -DMESA_PREFAB_RELEASE=26.2.2-local
+ninja -C build/amd64 softgpu_prefab
+cmake -S "$LNT" -B "$SDK" \
+  -DMESA_LLVMPIPE_PAYLOAD="$PWD/build/amd64/libernt-basicrender-26.2.2-local-amd64.zip"
+ninja -C "$SDK" liberntimg
+```
+
+The ZIP contains `payload.json`, licenses, the four entry DLLs, `mesa_swcore.dll`
+and `lvp_icd.json`. Keep the unstripped `build/amd64/softgpu` files and map for
+diagnostics. The PE forwarders preserve each public DEF; only the WGL entry
+imports the private process/thread callback. Do not install individual DLLs.
+For distribution use the `basicrender-<release>` tag and one
+`libernt-basicrender-<release>-<arch>.zip` per ABI. `MESA_PREFAB_RELEASE`
+identifies this set independently of the Mesa and LLVM versions in the manifest.
+Do not reuse the legacy `mesa-llvmpipe-*` release or produce an MSI.
+LiberNT stages a `swcore-v1` archive as one system component at image build time.
+Check `d3dkmt_apitest soft_core`, `d3dkmt_apitest soft_icd`,
+`d3d12_apitest tier_dispatch` and `vulkan-1_apitest software_present` in the guest.
+
+### RISC-V64 shared package
+
+Use the `softgpu_sdk` target of a Clang `riscv64` build. Follow the
+standalone steps above in separate RISC-V64 build and installation
+directories, substituting these LLVM settings:
+
+```sh
+-DLLVM_HOST_TRIPLE=riscv64-w64-mingw32 -DLLVM_DEFAULT_TARGET_TRIPLE=riscv64-w64-mingw32 \
+-DLLVM_TARGETS_TO_BUILD=RISCV -DLLVM_TARGET_ARCH=riscv64
+```
+
+Use the same SDK for LLVM and Mesa. The profile reads `OARCH` from the
+OS build and selects `lp64`, `medany` and `-mno-relax`. Gallivm uses
+ORC JIT on this target. Run `python3 cmake/test_softgpu_sdk.py` to check
+target selection without a cross build. Pass the `-riscv64.zip` produced
+by `softgpu_prefab` to `MESA_LLVMPIPE_PAYLOAD` in the OS build.
+
+### ARM64X shared package
+
+Configure two Ninja builds of the same checkout with `MESA_SWCORE=ON` as
+above. Use the native ARM64 SDK and LLVM for one, the `_fex_arm64ec` SDK
+and matching ARM64EC LLVM for the other. The latter SDK reports `ARCH=arm64`
+with `ARM64EC_RUNTIME=ON`. Its target triple is `arm64ec-w64-mingw32`.
+
+```sh
+cmake -S . -B "$NATIVE" -DMESA_ARM64EC_BUILD_DIR="$EC"
+ninja -C "$NATIVE" softgpu_prefab
+python3 cmake/test_softgpu_arm64x.py "$NATIVE"
+```
+
+Use absolute paths and put `llvm-nm` and `llvm-readobj` on `PATH`. The
+native target builds both halves and links the core and all four entry DLLs
+under `arm64x/` before stripping and packaging. The ZIP still targets `arm64`.
+The EC build alone does not produce a distributable ZIP. The test checks
+the unstripped symbols and both export views, not just the PE machine field.
+
+Run the graphics tests as AMD64 applications on ARM64 as well as natively.
+Repeat `opengl32_apitest wgl_render` and `dxgi_apitest dwm_render` in new
+processes with `MESA_SHADER_CACHE_SHOW_STATS=true`. ARM64EC uses cached
+relocatable objects in EC-marked memory, not directly executable file
+views. Check for `reloc_hit` on repeat runs and verify the pixel results.
 
 ## Maintaining the port
 
