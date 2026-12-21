@@ -1679,7 +1679,7 @@ if(MESA_V3D)
 endif()
 if(MESA_LLVMPIPE)
     target_include_directories(gallium PRIVATE
-        "${MESA_LLVM_ROOT}/include"
+        ${LLVM_INCLUDE_DIRS}
     )
 endif()
 target_compile_options(gallium PRIVATE
@@ -2063,7 +2063,7 @@ if(MESA_V3D)
 endif()
 if(MESA_LLVMPIPE)
     target_include_directories(mesa_gallium PRIVATE
-        "${MESA_LLVM_ROOT}/include"
+        ${LLVM_INCLUDE_DIRS}
     )
 endif()
 if(MESA_PROFILE STREQUAL "arm64" OR MESA_PROFILE STREQUAL "arm64ec" OR MESA_PROFILE STREQUAL "arm")
@@ -2444,7 +2444,7 @@ if(MESA_LLVMPIPE)
             "${PROJECT_SOURCE_DIR}/src/compiler"
             "${PROJECT_BINARY_DIR}/src/util"
             "${PROJECT_BINARY_DIR}/src/util/format"
-            "${MESA_LLVM_ROOT}/include"
+            ${LLVM_INCLUDE_DIRS}
         )
     endif()
     if(MESA_LLVMPIPE)
