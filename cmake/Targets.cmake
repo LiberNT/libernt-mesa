@@ -197,7 +197,7 @@ if(MESA_PROFILE STREQUAL "arm64" OR MESA_PROFILE STREQUAL "arm64ec" OR MESA_PROF
         "${PROJECT_SOURCE_DIR}/src/util/cache_ops_aarch64.c"
     )
 endif()
-if(MESA_PROFILE STREQUAL "riscv64")
+if(MESA_PROFILE MATCHES "^(riscv64|loongarch64)$")
     target_sources(mesa_util PRIVATE
         "${PROJECT_SOURCE_DIR}/src/util/cache_ops_null.c"
     )
@@ -1837,7 +1837,7 @@ if(NOT MESA_LLVMPIPE)
             "${MESA_LIBERNT_INCLUDE_DIR}/libs/zlib"
         )
     endif()
-    if(MESA_PROFILE STREQUAL "arm64" OR MESA_PROFILE STREQUAL "arm64ec" OR MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "riscv64")
+    if(MESA_PROFILE STREQUAL "arm64" OR MESA_PROFILE STREQUAL "arm64ec" OR MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE MATCHES "^(riscv64|loongarch64)$")
         target_compile_options(softpipe PRIVATE
             "$<$<COMPILE_LANGUAGE:C>:-fvisibility=hidden>"
             "$<$<COMPILE_LANGUAGE:C>:-DXXH_FORCE_ALIGN_CHECK=0>"

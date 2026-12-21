@@ -119,7 +119,7 @@
 #endif
 
 #if defined(__loongarch__)
-#ifdef __loongarch_lp64
+#if defined(__loongarch_lp64) || defined(_M_LOONGARCH64)
 #define DETECT_ARCH_LOONGARCH64 1
 #else
 #error "detect_arch: unknown target loongarch base ABI type"
