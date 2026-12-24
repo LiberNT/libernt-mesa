@@ -340,7 +340,7 @@ LPJit::LPJit() :jit_dylib_count(0) {
    lljit = ExitOnErr(
       LLJITBuilder()
          .setJITTargetMachineBuilder(std::move(JTMB))
-#if defined(__LIBERNT__) && DETECT_ARCH_RISCV64 == 1
+#if defined(__LIBERNT__) && (DETECT_ARCH_RISCV64 || DETECT_ARCH_LOONGARCH64)
          .setPlatformSetUp(setUpInactivePlatform)
 #endif
 #ifdef USE_JITLINK
@@ -392,6 +392,8 @@ llvm::orc::JITTargetMachineBuilder LPJit::create_jtdb() {
 #  else
    JITTargetMachineBuilder JTMB((Triple("i686-pc-win32-elf")));
 #  endif
+#elif defined(__LIBERNT__) && DETECT_ARCH_LOONGARCH64
+   JITTargetMachineBuilder JTMB((Triple("loongarch64-pc-win32-elf")));
 #elif defined(__LIBERNT__) && DETECT_ARCH_RISCV64 == 1
    JITTargetMachineBuilder JTMB((Triple("riscv64-pc-win32-elf")));
 #else
@@ -436,7 +438,7 @@ llvm::orc::JITTargetMachineBuilder LPJit::create_jtdb() {
 #endif
 
 #if DETECT_ARCH_LOONGARCH64 == 1
-#if defined(__loongarch_lp64) && defined(__loongarch_double_float)
+#if (defined(__loongarch_lp64) || defined(_M_LOONGARCH64)) && defined(__loongarch_double_float)
    options.MCOptions.ABIName = "lp64d";
 #else
 #error "GALLIVM: unknown target loongarch float abi"
