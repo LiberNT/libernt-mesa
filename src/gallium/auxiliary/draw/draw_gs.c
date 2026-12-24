@@ -248,7 +248,7 @@ llvm_fetch_gs_input(struct draw_context *draw,
 {
    struct draw_gs_run_state *state = draw->gs.run_state;
    const unsigned input_vertex_stride = state->input_vertex_stride;
-   float (*input_data)[6][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS] = &state->gs_input->data;
+   float (*input_data)[DRAW_GS_MAX_INPUT_VERTICES][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS] = &state->gs_input->data;
 
    state->llvm_prim_ids[state->fetched_prim_count] = state->in_prim_idx;
 
@@ -579,6 +579,24 @@ gs_tri_adj(struct draw_context *draw, const struct draw_geometry_shader *shader,
    increment_prim(draw, shader);
 }
 
+
+static void
+gs_patch(struct draw_context *draw, const struct draw_geometry_shader *shader,
+         const uint16_t *elts, unsigned start, unsigned num_vertices)
+{
+   unsigned indices[DRAW_GS_MAX_INPUT_VERTICES];
+
+   assert(num_vertices <= DRAW_GS_MAX_INPUT_VERTICES);
+
+   for (unsigned i = 0; i < num_vertices; i++)
+      indices[i] = elts ? elts[start + i] : start + i;
+
+   shader->fetch_inputs(draw, shader, indices, num_vertices,
+                        draw->gs.run_state->fetched_prim_count);
+
+   increment_prim(draw, shader);
+}
+
 #define FUNC         gs_run
 #define GET_ELT(idx) (idx)
 #include "draw_gs_tmp.h"
@@ -613,7 +631,9 @@ draw_geometry_shader_run(struct draw_context *draw,
    const unsigned num_input_verts =
       input_prim->linear ? input_verts->count : input_prim->count;
    const unsigned num_in_primitives =
-      align(MAX2(u_decomposed_prims_for_vertices(input_prim->prim,
+      align(MAX2(input_prim->prim == MESA_PRIM_PATCHES ?
+                 num_input_verts / draw->pt.vertices_per_patch :
+                 u_decomposed_prims_for_vertices(input_prim->prim,
                                                  num_input_verts),
                  u_decomposed_prims_for_vertices(shader->input_primitive,
                                                  num_input_verts)),
@@ -704,7 +724,12 @@ draw_geometry_shader_run(struct draw_context *draw,
 
    shader->prepare(draw, shader, constants);
 
-   if (input_prim->linear)
+   if (input_prim->prim == MESA_PRIM_PATCHES) {
+      const unsigned num_vertices = draw->pt.vertices_per_patch;
+
+      for (unsigned i = 0; i + num_vertices <= input_prim->count; i += num_vertices)
+         gs_patch(draw, shader, input_prim->linear ? NULL : input_prim->elts, i, num_vertices);
+   } else if (input_prim->linear)
       gs_run(draw, shader, input_prim, input_verts,
              output_prims, output_verts);
    else

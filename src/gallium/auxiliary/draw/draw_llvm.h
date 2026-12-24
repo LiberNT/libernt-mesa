@@ -161,7 +161,7 @@ typedef bool
 typedef int
 (*draw_gs_jit_func)(struct draw_gs_jit_context *context,
                     const struct lp_jit_resources *resources,
-                    float inputs[6][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS],
+                    float (*inputs)[PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS],
                     struct vertex_header **output,
                     unsigned num_prims,
                     unsigned instance_id,
