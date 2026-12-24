@@ -984,7 +984,7 @@ llvmpipe_screen_late_init(struct llvmpipe_screen *screen)
    if (screen->late_init_done)
       goto out;
 
-   screen->rast = lp_rast_create(screen->num_threads);
+   screen->rast = lp_rast_create(&screen->num_threads);
    if (!screen->rast) {
       ret = false;
       goto out;
