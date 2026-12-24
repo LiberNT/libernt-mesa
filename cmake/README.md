@@ -3,7 +3,7 @@
 This build compiles the vendored Mesa 26.2.2 Windows WGL and Lavapipe
 configurations directly with CMake. Configuration, compilation, generator
 execution and incremental rebuilds do not invoke or read another build
-system's metadata. LiberNT uses this project for i386, AMD64, ARM64,
+system's metadata. LiberNT uses this project for i386, AMD64, ARM32, ARM64,
 ARM64EC and RISC-V64.
 
 The BasicRender profile builds LLVMpipe and Lavapipe into `mesa_swcore.dll`
@@ -198,6 +198,25 @@ OS build and selects `lp64`, `medany` and `-mno-relax`. Gallivm uses
 ORC JIT on this target. Run `python3 cmake/test_softgpu_sdk.py` to check
 target selection without a cross build. Pass the `-riscv64.zip` produced
 by `softgpu_prefab` to `MESA_LLVMPIPE_PAYLOAD` in the OS build.
+
+### ARM32 shared package
+
+Use the `softgpu_sdk` target of a Clang `arm` build and the same SDK for
+LLVM and Mesa. Apply the LiberNT SDK patch to LLVM: it makes the ARM
+backend choose its object format from the triple instead of the OS, and
+emit no EHABI tables for Windows, so the JIT can use ELF. Substitute these
+LLVM settings:
+
+```sh
+-DLLVM_HOST_TRIPLE=armv7-w64-mingw32 -DLLVM_DEFAULT_TARGET_TRIPLE=armv7-w64-mingw32 \
+-DLLVM_TARGETS_TO_BUILD=ARM -DLLVM_TARGET_ARCH=ARM
+```
+
+Gallivm uses ORC JIT with JITLink and the `thumbv7-pc-win32-elf` triple,
+and enables NEON, which the Windows ARM32 ABI requires. The entry DLLs
+mark their forwarders `DATA`, because lld sets the Thumb bit on the name
+of an ARM forwarder otherwise. Pass the `-arm.zip` to
+`MESA_LLVMPIPE_PAYLOAD` in the OS build.
 
 ### ARM64X shared package
 

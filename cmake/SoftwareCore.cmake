@@ -15,9 +15,13 @@ foreach(driver IN LISTS _sw_drivers)
     list(APPEND _sw_defs "${definition}")
     list(APPEND _sw_exports "${_sw_dir}/${driver}.def")
 endforeach()
+set(_sw_export_options)
+if(MESA_ARCH STREQUAL "arm")
+    set(_sw_export_options --data-forwarders)
+endif()
 add_custom_command(OUTPUT ${_sw_exports}
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/software_exports.py"
-        "${_sw_dir}" ${_sw_drivers} ${_sw_defs}
+        "${_sw_dir}" ${_sw_export_options} ${_sw_drivers} ${_sw_defs}
     DEPENDS "${CMAKE_CURRENT_LIST_DIR}/software_exports.py" ${_sw_defs}
     VERBATIM)
 add_custom_target(softgpu_exports DEPENDS ${_sw_exports})
