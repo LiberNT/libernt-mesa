@@ -32,6 +32,9 @@ class SoftgpuSDK(unittest.TestCase):
         self.check_target("arm64", "ARM64EC_RUNTIME:BOOL=OFF", "arm64:aarch64:aarch64-w64-mingw32:")
         self.check_target("arm64", "ARM64EC_RUNTIME:BOOL=ON", "arm64ec:arm64ec:arm64ec-w64-mingw32:")
 
+    def test_arm(self):
+        self.check_target("arm", "OARCH:STRING=armv7-a", "arm:arm:armv7-w64-mingw32:")
+
     def test_riscv64(self):
         for isa in ("rv64gc", "rva22u64"):
             with self.subTest(isa=isa):

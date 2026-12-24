@@ -197,7 +197,7 @@ if(MESA_PROFILE STREQUAL "arm64" OR MESA_PROFILE STREQUAL "arm64ec" OR MESA_PROF
         "${PROJECT_SOURCE_DIR}/src/util/cache_ops_aarch64.c"
     )
 endif()
-if(MESA_PROFILE STREQUAL "riscv64")
+if(MESA_PROFILE STREQUAL "riscv64" OR MESA_PROFILE STREQUAL "llvm-arm")
     target_sources(mesa_util PRIVATE
         "${PROJECT_SOURCE_DIR}/src/util/cache_ops_null.c"
     )
@@ -2169,7 +2169,7 @@ if(MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE
         "mesa_sse41"
     )
 endif()
-if(MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64" OR MESA_PROFILE STREQUAL "llvm-arm64")
+if(MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64" OR MESA_PROFILE STREQUAL "llvm-arm64" OR MESA_PROFILE STREQUAL "llvm-arm")
     target_link_libraries(mesa_gallium PRIVATE
         "-Wl,--subsystem,console"
     )
@@ -2267,7 +2267,7 @@ if(MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE
         "mesa_util_clflushopt"
     )
 endif()
-if(MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64" OR MESA_PROFILE STREQUAL "llvm-arm64")
+if(MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64" OR MESA_PROFILE STREQUAL "llvm-arm64" OR MESA_PROFILE STREQUAL "llvm-arm")
     target_link_libraries(opengl32 PRIVATE
         "-Wl,--subsystem,console"
     )

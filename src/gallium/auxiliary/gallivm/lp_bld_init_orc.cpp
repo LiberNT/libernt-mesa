@@ -340,7 +340,7 @@ LPJit::LPJit() :jit_dylib_count(0) {
    lljit = ExitOnErr(
       LLJITBuilder()
          .setJITTargetMachineBuilder(std::move(JTMB))
-#if defined(__LIBERNT__) && DETECT_ARCH_RISCV64 == 1
+#if defined(__LIBERNT__) && (DETECT_ARCH_RISCV64 == 1 || DETECT_ARCH_ARM == 1)
          .setPlatformSetUp(setUpInactivePlatform)
 #endif
 #ifdef USE_JITLINK
@@ -394,6 +394,8 @@ llvm::orc::JITTargetMachineBuilder LPJit::create_jtdb() {
 #  endif
 #elif defined(__LIBERNT__) && DETECT_ARCH_RISCV64 == 1
    JITTargetMachineBuilder JTMB((Triple("riscv64-pc-win32-elf")));
+#elif defined(__LIBERNT__) && DETECT_ARCH_ARM == 1
+   JITTargetMachineBuilder JTMB((Triple("thumbv7-pc-win32-elf")));
 #else
    /*
     * llvm::sys::getProcessTriple() is bogus. It returns the host LLVM was

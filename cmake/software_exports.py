@@ -17,6 +17,11 @@ def exports(path):
 
 
 def main(directory, *args):
+    # lld sets the Thumb bit on an ARM forwarder's name RVA unless the export is DATA.
+    suffix = ""
+    if args and args[0] == "--data-forwarders":
+        suffix = " DATA"
+        args = args[1:]
     output = Path(directory)
     output.mkdir(parents=True, exist_ok=True)
     core = {"MesaSwWglMain"}
@@ -26,7 +31,7 @@ def main(directory, *args):
         if not names or len(names) != len(set(names)) or core.intersection(names):
             raise ValueError(f"{source}: empty or conflicting exports")
         core.update(names)
-        drivers[driver] = [f"{name}=mesa_swcore.{name}" for name in names]
+        drivers[driver] = [f"{name}=mesa_swcore.{name}{suffix}" for name in names]
     drivers["mesa_swcore"] = sorted(core)
     for driver, names in drivers.items():
         (output / f"{driver}.def").write_text("EXPORTS\n" + "\n".join(names) + "\n",
