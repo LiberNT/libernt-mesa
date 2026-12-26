@@ -86,6 +86,10 @@
 #include "lp_bld_misc.h"
 #include "lp_bld_debug.h"
 
+#if DETECT_ARCH_ARM64EC
+extern "C" void __chkstk_arm64ec(void);
+#endif
+
 static void lp_run_atexit_for_destructors(void);
 
 namespace {
@@ -643,6 +647,9 @@ lp_build_create_jit_compiler_for_module(LLVMExecutionEngineRef *OutJIT,
    JIT->RegisterJITEventListener(JEL);
 #endif
    if (JIT) {
+#if DETECT_ARCH_ARM64EC
+      JIT->addGlobalMapping("__chkstk", (uint64_t)(uintptr_t)__chkstk_arm64ec);
+#endif
       *OutJIT = wrap(JIT);
       return 0;
    }
