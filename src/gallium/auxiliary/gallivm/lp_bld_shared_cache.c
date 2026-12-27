@@ -336,6 +336,10 @@ lp_shared_coro_free(char *ptr)
    os_free_aligned(ptr);
 }
 
+#if DETECT_ARCH_ARM64EC
+void __chkstk_arm64ec(void);
+#endif
+
 static void *
 lp_shared_resolve_external(const char *name)
 {
@@ -403,9 +407,13 @@ lp_shared_resolve_external(const char *name)
 
    if (sizeof(void *) == 8 &&
        (strcmp(name, "___chkstk_ms") == 0 || strcmp(name, "__chkstk") == 0)) {
+#if DETECT_ARCH_ARM64EC
+      return (void *)__chkstk_arm64ec;
+#else
       HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
       if (ntdll)
          return (void *)GetProcAddress(ntdll, "__chkstk");
+#endif
    }
 
    return NULL;
