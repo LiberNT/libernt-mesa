@@ -38,7 +38,7 @@
 #include "util/mesa-blake3.h"
 
 static const char *image_function_base_hash = "8ca89d7a4ab5830be6a1ba1140844081235b01164a8fce8316ca6a2f81f1a899";
-static const char *sample_function_base_hash = "0789b032c4a1ddba086e07496fe2a992b1ee08f78c0884a2923564b1ed52b9cc";
+static const char *sample_function_base_hash = "1789b032c4a1ddba086e07496fe2a992b1ee08f78c0884a2923564b1ed52b9cc";
 static const char *size_function_base_hash = "6d249ab9c1106c68b87ec9fdb5ade28368171d27f221c687f32ae1544231d2fe";
 static const char *jit_sample_function_base_hash = "21de75bb5dbcfea1f90d03b8b688f19bdb0d96f95681cbe8b26853e1723846e4";
 static const char *jit_fetch_function_base_hash = "8cc6d433304c6e2f24581f47121678bbe90d170aff4a206ce122d677639254d3";
@@ -512,12 +512,13 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
       }
 
       if (util_format_is_pure_integer(texture->static_state.format) &&
+          op_type == LP_SAMPLER_OP_TEXTURE &&
           (sampler->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
            sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ||
            sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR))
          supported = false;
 
-      if (sampler->aniso) {
+      if (sampler->aniso && op_type == LP_SAMPLER_OP_TEXTURE) {
          if (util_format_is_pure_integer(texture->static_state.format))
             supported = false;
       }
