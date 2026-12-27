@@ -374,6 +374,8 @@ lp_build_llvm_texture_member(struct gallivm_state *gallivm,
    } else if (gallivm->texture_descriptor) {
       static_assert(offsetof(struct lp_image_descriptor, texture) == 0, "Invalid texture offset!");
       LLVMValueRef texture_ptr = gallivm->texture_descriptor;
+      if (gallivm->texture_state && member_index != LP_JIT_TEXTURE_BASE)
+         texture_ptr = gallivm->texture_state;
 
       LLVMTypeRef texture_ptr_type = LLVMStructGetTypeAtIndex(resources_type, LP_JIT_RES_TEXTURES);
       LLVMTypeRef texture_type = LLVMGetElementType(texture_ptr_type);

@@ -209,6 +209,7 @@ LLVMTypeRef lp_build_image_function_type(struct gallivm_state *gallivm,
 struct lp_texture_handle_state {
    struct lp_static_texture_state static_state;
    struct lp_jit_texture dynamic_state;
+   bool sized_descriptor;
 };
 
 struct lp_texture_functions {
@@ -254,6 +255,11 @@ struct lp_image_descriptor {
    void *functions;
 
    uint32_t padding[2];
+};
+
+struct lp_sized_image_descriptor {
+   struct lp_image_descriptor image;
+   struct lp_jit_texture state;
 };
 
 struct lp_sampler_descriptor {

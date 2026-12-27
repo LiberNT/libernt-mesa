@@ -40,6 +40,8 @@ struct lp_sampler_matrix {
    uint32_t sampler_count;
    uint32_t sampler_capacity;
 
+   bool sized_descriptors;
+
    BITSET_DECLARE(sample_keys, LP_SAMPLE_KEY_COUNT);
    BITSET_DECLARE(image_ops, LP_TOTAL_IMAGE_OP_COUNT);
 

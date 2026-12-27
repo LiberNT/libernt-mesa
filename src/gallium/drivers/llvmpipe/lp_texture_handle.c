@@ -57,14 +57,22 @@ llvmpipe_get_texture_functions(struct llvmpipe_context *ctx, const struct pipe_s
    memset(&state, 0, sizeof(state));
    lp_sampler_static_texture_state(&state.static_state, view);
 
-   if (view->texture)
-      lp_jit_texture_from_pipe(&state.dynamic_state, view);
-   else
-      assert(view->format == PIPE_FORMAT_NONE);
+   if (ctx->sampler_matrix.sized_descriptors) {
+      state.sized_descriptor = true;
+      if (view->texture && view->texture->target == PIPE_BUFFER) {
+         state.static_state.pot_width = false;
+         state.static_state.level_zero_only = true;
+      }
+   } else {
+      if (view->texture)
+         lp_jit_texture_from_pipe(&state.dynamic_state, view);
+      else
+         assert(view->format == PIPE_FORMAT_NONE);
 
-   state.dynamic_state.base = NULL;
-   if (state.static_state.tiled)
-      state.dynamic_state.residency = NULL;
+      state.dynamic_state.base = NULL;
+      if (state.static_state.tiled)
+         state.dynamic_state.residency = NULL;
+   }
 
    return llvmpipe_register_texture(ctx, &state, true);
 }
@@ -320,6 +328,17 @@ compile_function(struct llvmpipe_context *ctx, struct gallivm_state *gallivm, LL
    util_dynarray_append(&ctx->sampler_matrix.gallivms, gallivm);
 
    return function_ptr;
+}
+
+static void
+set_texture_state(struct gallivm_state *gallivm, struct lp_texture_handle_state *texture)
+{
+   if (texture->sized_descriptor) {
+      LLVMValueRef offset = lp_build_const_int64(gallivm, offsetof(struct lp_sized_image_descriptor, state));
+      gallivm->texture_state = LLVMBuildAdd(gallivm->builder, gallivm->texture_descriptor, offset, "");
+   } else {
+      gallivm->texture_dynamic_state = &texture->dynamic_state;
+   }
 }
 
 static void *
@@ -617,7 +636,7 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
    gallivm->builder = LLVMCreateBuilderInContext(gallivm->context);
    LLVMPositionBuilderAtEnd(gallivm->builder, block);
 
-   gallivm->texture_dynamic_state = &texture->dynamic_state;
+   set_texture_state(gallivm, texture);
 
    LLVMValueRef texel_out[5] = { 0 };
    if (supported) {
@@ -714,7 +733,7 @@ compile_size_function(struct llvmpipe_context *ctx, struct lp_texture_handle_sta
    gallivm->builder = LLVMCreateBuilderInContext(gallivm->context);
    LLVMPositionBuilderAtEnd(gallivm->builder, block);
 
-   gallivm->texture_dynamic_state = &texture->dynamic_state;
+   set_texture_state(gallivm, texture);
 
    LLVMValueRef out_sizes[4] = { 0 };
    params.sizes_out = out_sizes;
@@ -1229,6 +1248,14 @@ compile_sample_functions(struct llvmpipe_context *ctx, struct lp_texture_handle_
    }
 }
 
+static bool
+same_texture_state(const struct lp_texture_handle_state *a, const struct lp_texture_handle_state *b)
+{
+   return a->sized_descriptor == b->sized_descriptor &&
+          !memcmp(&a->static_state, &b->static_state, sizeof(a->static_state)) &&
+          (a->sized_descriptor || !memcmp(&a->dynamic_state, &b->dynamic_state, sizeof(a->dynamic_state)));
+}
+
 static struct lp_texture_functions *
 llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle_state *state, bool sampled)
 {
@@ -1237,7 +1264,7 @@ llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle
    bool packed = true;
    uint32_t dst_index = matrix->texture_count;
    for (uint32_t i = 0; i < matrix->texture_count; i++) {
-      if (memcmp(&matrix->textures[i]->state, state, sizeof(struct lp_texture_handle_state)))
+      if (!same_texture_state(&matrix->textures[i]->state, state))
          continue;
 
       bool has_functions = sampled ? matrix->textures[i]->sampled : matrix->textures[i]->storage;
