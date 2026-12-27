@@ -213,7 +213,6 @@ struct lp_texture_handle_state {
 
 struct lp_texture_functions {
    void ***sample_functions;
-   uint32_t sampler_count;
 
    void **fetch_functions;
 

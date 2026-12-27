@@ -1411,7 +1411,7 @@ static void
 lp_init_driver_key(struct lp_shared_cache *cache)
 {
    static const char build_tag[] =
-      "LiberNT-LP-SharedCache-v1|" PACKAGE_VERSION "|" MESA_LLVM_VERSION_STRING "|" __DATE__ "|" __TIME__;
+      "LiberNT-LP-SharedCache-v2|" PACKAGE_VERSION "|" MESA_LLVM_VERSION_STRING "|" __DATE__ "|" __TIME__;
    const struct util_cpu_caps_t *cpu_caps = util_get_cpu_caps();
    unsigned gallivm_perf = gallivm_get_perf_flags();
    unsigned vec_width = lp_native_vector_width;
