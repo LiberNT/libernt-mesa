@@ -438,6 +438,143 @@ deref_array_offset(nir_builder *b, nir_deref_instr *deref, nir_variable **out_va
    return offset;
 }
 
+static struct shader_heap_binding *
+find_heap_binding(const struct shader_heap_layout *heap, const nir_variable *var)
+{
+   for (unsigned i = 0; i < heap->binding_count; ++i) {
+      if (heap->bindings[i].set == var->data.descriptor_set && heap->bindings[i].binding == var->data.binding)
+         return &heap->bindings[i];
+   }
+   return NULL;
+}
+
+static struct shader_heap_binding *
+find_tex_binding(const struct shader_heap_layout *heap, nir_tex_instr *tex, nir_tex_src_type type,
+                 nir_deref_instr **deref)
+{
+   const int source = nir_tex_instr_src_index(tex, type);
+
+   if (source < 0)
+      return NULL;
+   *deref = nir_src_as_deref(tex->src[source].src);
+   nir_variable *var = nir_deref_instr_get_variable(*deref);
+   return var ? find_heap_binding(heap, var) : NULL;
+}
+
+static bool
+find_elements_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct shader_heap_layout *heap = static_cast<const struct shader_heap_layout *>(data);
+   nir_deref_instr *deref = NULL;
+
+   (void)b;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const struct shader_heap_binding *sampler = find_tex_binding(heap, tex, nir_tex_src_sampler_deref, &deref);
+   struct shader_heap_binding *texture = find_tex_binding(heap, tex, nir_tex_src_texture_deref, &deref);
+   if (!texture || (sampler && sampler->in_memory))
+      return false;
+
+   uint64_t index = 0;
+   if (deref->deref_type == nir_deref_type_array)
+      index = nir_src_is_const(deref->arr.index) ? nir_src_as_uint(deref->arr.index) : UINT64_MAX;
+   if (index < 128u)
+      texture->elements[index / 64u] |= 1ull << (index % 64u);
+   else
+      texture->dynamic = true;
+   return false;
+}
+
+static void
+move_constant_arrays_to_slots(nir_shader *nir, struct shader_heap_layout *heap)
+{
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   nir_shader_instructions_pass(nir, find_elements_cb, nir_metadata_all, heap);
+
+   for (unsigned i = 0; i < heap->binding_count; ++i) {
+      struct shader_heap_binding *binding = &heap->bindings[i];
+      const unsigned slots = binding->elements[1] ? 64u + util_last_bit64(binding->elements[1])
+                                                  : util_last_bit64(binding->elements[0]);
+
+      if (!binding->in_memory || binding->dynamic || binding->set != heap->texture_set || !slots ||
+          slots > heap->slot_count - heap->next_slot)
+         continue;
+      nir_foreach_variable_in_shader(var, nir) {
+         if (var->data.descriptor_set == binding->set && var->data.binding == binding->binding)
+            var->data.binding = heap->next_slot;
+      }
+      binding->binding = heap->next_slot;
+      binding->count = slots;
+      binding->in_memory = false;
+      heap->next_slot += slots;
+   }
+}
+
+static nir_def *
+load_heap_handle(nir_builder *b, const struct shader_heap_layout *heap, const struct shader_heap_binding *binding,
+                 nir_def *index, bool sampler)
+{
+   nir_def *ubo = nir_imm_int(b, 0);
+   const unsigned entry = (binding->entry + 1u) * SHADER_HEAP_ENTRY_SIZE;
+   nir_def *base = nir_load_ubo(b, 1, 64, ubo, nir_imm_int(b, entry), .align_mul = 8, .range = ~0u);
+   nir_def *last = nir_load_ubo(b, 1, 32, ubo, nir_imm_int(b, entry + 8), .align_mul = 8, .range = ~0u);
+   nir_def *null = nir_load_ubo(b, 1, 64, ubo, nir_imm_int(b, sampler ? 8 : 0), .align_mul = 8, .range = ~0u);
+
+   index = nir_umin(b, index, last);
+   nir_def *offset = nir_imul_imm(b, nir_u2u64(b, index), heap->descriptor_size);
+   nir_def *address = nir_iadd_imm(b, nir_iadd(b, base, offset), heap->handle_offset);
+   nir_def *handle = nir_load_global_constant(b, 1, 64, address, .align_mul = 8);
+   return nir_bcsel(b, nir_ieq_imm(b, handle, 0), null, handle);
+}
+
+/* An instruction takes texture and sampler both from slots or both from memory, one in memory pulls the other along. */
+static bool
+lower_heap_tex_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct shader_heap_layout *heap = static_cast<const struct shader_heap_layout *>(data);
+
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const int sources[2] = { nir_tex_instr_src_index(tex, nir_tex_src_texture_deref),
+                            nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) };
+   const struct shader_heap_binding *bindings[2] = {};
+   bool in_memory = false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_variable *var = NULL;
+
+      if (sources[i] < 0)
+         continue;
+      var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[sources[i]].src));
+      bindings[i] = var ? find_heap_binding(heap, var) : NULL;
+      assert(bindings[i]);
+      if (!bindings[i])
+         return false;
+      in_memory |= bindings[i]->in_memory;
+   }
+   if (!in_memory)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   for (unsigned i = 0; i < 2; ++i) {
+      if (sources[i] < 0)
+         continue;
+      nir_variable *var;
+      nir_def *index = deref_array_offset(b, nir_src_as_deref(tex->src[sources[i]].src), &var);
+      nir_def *handle = load_heap_handle(b, heap, bindings[i], index, i == 1);
+      nir_src_rewrite(&tex->src[sources[i]].src, handle);
+      tex->src[sources[i]].src_type = i ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
+   }
+   tex->texture_index = 0;
+   tex->sampler_index = 0;
+   return true;
+}
+
 static enum pipe_format
 fallback_image_format_for_var(const nir_variable *var)
 {
@@ -592,8 +729,10 @@ mark_indexed_access_cb(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
 
-      tex->texture_non_uniform = fold_tex_offset(tex, nir_tex_src_texture_offset, &tex->texture_index);
-      tex->sampler_non_uniform = fold_tex_offset(tex, nir_tex_src_sampler_offset, &tex->sampler_index);
+      tex->texture_non_uniform = fold_tex_offset(tex, nir_tex_src_texture_offset, &tex->texture_index) ||
+                                 nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
+      tex->sampler_non_uniform = fold_tex_offset(tex, nir_tex_src_sampler_offset, &tex->sampler_index) ||
+                                 nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0;
       return tex->texture_non_uniform || tex->sampler_non_uniform;
    }
    if (instr->type != nir_instr_type_intrinsic)
@@ -1102,7 +1241,8 @@ ShaderNIRFromSpirv(struct pipe_screen *screen,
                    uint8_t vs_input_driver_loc[PIPE_MAX_ATTRIBS],
                    unsigned *num_vs_inputs,
                    unsigned uav_counter_image_base,
-                   unsigned uav_counter_buffers)
+                   unsigned uav_counter_buffers,
+                   struct shader_heap_layout *heap)
 {
    struct spirv_to_nir_options vtn_opts = {};
    vtn_opts.environment = NIR_SPIRV_VULKAN;
@@ -1190,6 +1330,11 @@ ShaderNIRFromSpirv(struct pipe_screen *screen,
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_vk_resources_cb,
             nir_metadata_control_flow, &counters);
 
+   if (heap) {
+      move_constant_arrays_to_slots(nir, heap);
+      NIR_PASS(_, nir, nir_shader_instructions_pass, lower_heap_tex_cb, nir_metadata_control_flow, heap);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
    NIR_PASS(_, nir, nir_lower_samplers);
 
    if (stage == MESA_SHADER_COMPUTE) {

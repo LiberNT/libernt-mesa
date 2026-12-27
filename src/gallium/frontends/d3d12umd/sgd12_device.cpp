@@ -63,7 +63,7 @@ sgd12_get_caps(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *caps)
    }
    case D3D12DDICAPS_TYPE_D3D12_OPTIONS: {
       D3D12DDI_D3D12_OPTIONS_DATA_0089 options = {};
-      options.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_1;
+      options.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_2;
       options.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
       options.OutputMergerLogicOp = TRUE;
       options.WriteBufferImmediateQueueFlags = static_cast<D3D12DDI_COMMAND_QUEUE_FLAGS>(
@@ -149,6 +149,8 @@ sgd12_create_device(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_CREATEDEVICE_01
    device->core = *args->p12UMCallbacks_0062;
    InitializeSRWLock(&device->aux_lock);
    InitializeSRWLock(&device->va_lock);
+   InitializeSRWLock(&device->heap_lock);
+   InitializeSRWLock(&device->srv_lock);
    InitializeSRWLock(&device->sampler_lock);
    InitializeSRWLock(&device->queue_lock);
 
@@ -161,6 +163,20 @@ sgd12_create_device(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_CREATEDEVICE_01
       device->~sgd12_device();
       return E_OUTOFMEMORY;
    }
+
+   struct pipe_sampler_state null_sampler = {};
+   sgd12_init_handles(device->aux);
+   device->null_sampler = sgd12_create_sampler_handle(device->aux, &null_sampler);
+   device->null_image = sgd12_create_image_handle();
+   if (!device->null_sampler || !device->null_image) {
+      sgd12_destroy_handle(device->null_sampler);
+      sgd12_destroy_handle(device->null_image);
+      device->aux->destroy(device->aux);
+      device->screen->destroy(device->screen);
+      device->~sgd12_device();
+      return E_OUTOFMEMORY;
+   }
+   sgd12_set_image_handle(device->aux, device->null_image, NULL);
    return S_OK;
 }
 
@@ -170,11 +186,19 @@ sgd12_destroy_device(D3D12DDI_HDEVICE handle)
    struct sgd12_device *device = sgd12_device_from(handle);
 
    assert(device->buffers.empty());
+   while (struct sgd12_view *view = device->free_srvs) {
+      device->free_srvs = view->next;
+      sgd12_destroy_handle(view->handle);
+      FREE(view);
+   }
    for (struct sgd12_sampler *sampler : device->samplers) {
       if (sampler->cso)
          device->aux->delete_sampler_state(device->aux, sampler->cso);
+      sgd12_destroy_handle(sampler->handle);
       FREE(sampler);
    }
+   sgd12_destroy_handle(device->null_sampler);
+   sgd12_destroy_handle(device->null_image);
    device->aux->destroy(device->aux);
    device->screen->destroy(device->screen);
    device->~sgd12_device();

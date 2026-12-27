@@ -384,6 +384,10 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
 
    std::vector<struct vkd3d_shader_resource_binding> vk_bindings;
    std::vector<struct vkd3d_shader_uav_counter_binding> uav_counters;
+   std::vector<struct shader_heap_binding> heap_bindings;
+   unsigned next_heap_srv = SGD12_MAX_SRVS;
+   unsigned next_heap_sampler = SGD12_MAX_SAMPLERS;
+   unsigned root_srvs = 0;
    unsigned next_cbv = 0;
    unsigned next_srv = 0;
    unsigned next_sampler = 0;
@@ -393,6 +397,14 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
    uint64_t images_mask = 0;
    uint64_t image_buffers_mask = 0;
    uint64_t msaa_images_mask = 0;
+
+   for (unsigned i = 0; i < scan_desc.descriptor_count; ++i) {
+      const struct vkd3d_shader_descriptor_info &d = scan_desc.descriptors[i];
+      struct sgd12_binding sb = {};
+
+      sgd12_resolve_root_binding(rs, stage, d.type, d.register_space, d.register_index, &sb);
+      root_srvs += d.type == VKD3D_SHADER_DESCRIPTOR_TYPE_SRV && sb.source == SGD12_SOURCE_ROOT_DESCRIPTOR;
+   }
 
    for (unsigned i = 0; i < scan_desc.descriptor_count; ++i) {
       const struct vkd3d_shader_descriptor_info &d = scan_desc.descriptors[i];
@@ -408,7 +420,8 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
 
       struct sgd12_binding sb = {};
       sb.kind = sgd12_binding_kind_for_vkd3d(d.type);
-      sb.count = count;
+      sb.count = sb.slot_count = count;
+      sb.elements[0] = 1u;
       sb.buffer = (d.resource_type == VKD3D_SHADER_RESOURCE_BUFFER);
       sgd12_resolve_root_binding(rs, stage, d.type, d.register_space, d.register_index, &sb);
 
@@ -422,16 +435,28 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
          next_cbv += count;
          break;
       case VKD3D_SHADER_DESCRIPTOR_TYPE_SRV:
-         if (next_srv + count > SGD12_MAX_SRVS)
-            continue;
+         if (sb.source == SGD12_SOURCE_ROOT_DESCRIPTOR)
+            root_srvs--;
+         if (d.count == ~0u || count > 1 || next_srv + count + root_srvs > SGD12_MAX_SRVS) {
+            sb.in_memory = true;
+            sb.count = vb.binding.count = d.count;
+            vb.binding.set = D3D10UMD_DESC_SET_SRV;
+            vb.binding.binding = next_heap_srv++;
+            break;
+         }
          vb.binding.set = D3D10UMD_DESC_SET_SRV;
          vb.binding.binding = next_srv;
          sb.slot = next_srv;
          next_srv += count;
          break;
       case VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER:
-         if (next_sampler + count > SGD12_MAX_SAMPLERS)
-            continue;
+         if (d.count == ~0u || next_sampler + count > SGD12_MAX_SAMPLERS) {
+            sb.in_memory = true;
+            sb.count = vb.binding.count = d.count;
+            vb.binding.set = D3D10UMD_DESC_SET_SAMPLER;
+            vb.binding.binding = next_heap_sampler++;
+            break;
+         }
          vb.binding.set = D3D10UMD_DESC_SET_SAMPLER;
          vb.binding.binding = next_sampler;
          sb.slot = next_sampler;
@@ -473,6 +498,10 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
       default:
          continue;
       }
+      if (d.type == VKD3D_SHADER_DESCRIPTOR_TYPE_SRV || d.type == VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER)
+         heap_bindings.push_back({ vb.binding.set, vb.binding.binding, (unsigned)shader->bindings.size(),
+                                   sb.count, sb.in_memory, false, {} });
+      shader->reads_heap |= sb.in_memory;
       vk_bindings.push_back(vb);
       shader->bindings.push_back(sb);
    }
@@ -504,13 +533,33 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
 
    const struct shader_signatures signatures = { in_sig.data(), (unsigned)in_sig.size(),
                                                 out_sig.data(), (unsigned)out_sig.size(), streams };
+   struct shader_heap_layout heap = { heap_bindings.data(), (unsigned)heap_bindings.size(),
+                                      D3D10UMD_DESC_SET_SRV, next_srv, SGD12_MAX_SRVS, SGD12_DESCRIPTOR_SIZE,
+                                      offsetof(struct sgd12_descriptor, handle) };
    nir_shader *nir = ShaderNIRFromSpirv(device->screen, stage, &spirv, &signatures,
                                         shader->vs_input_driver_loc, &shader->num_vs_inputs,
-                                        shader->counter_base, 0);
+                                        shader->counter_base, 0, shader->reads_heap ? &heap : NULL);
    vkd3d_shader_free_shader_code(&spirv);
    if (!nir) {
       sgd12_set_error(device, E_OUTOFMEMORY);
       return;
+   }
+
+   if (shader->reads_heap) {
+      shader->reads_heap = false;
+      for (const struct shader_heap_binding &hb : heap_bindings) {
+         struct sgd12_binding *sb = &shader->bindings[hb.entry];
+
+         if (sb->in_memory && !hb.in_memory) {
+            sb->in_memory = false;
+            sb->slot = hb.binding;
+            sb->slot_count = hb.count;
+            sb->elements[0] = hb.elements[0];
+            sb->elements[1] = hb.elements[1];
+         }
+         shader->reads_heap |= hb.in_memory;
+      }
+      next_srv = heap.next_slot;
    }
 
    ShaderNIRMapOutputs(nir, &signatures, shader->output_slots);
@@ -520,7 +569,8 @@ sgd12_compile_shader(struct sgd12_device *device, mesa_shader_stage stage,
       return;
    }
 
-   const unsigned num_ubos = next_cbv ? Shader_pipe_constant_buffer_index(next_cbv - 1) + 1u : 0u;
+   const unsigned num_ubos = next_cbv ? Shader_pipe_constant_buffer_index(next_cbv - 1) + 1u
+                                      : shader->reads_heap ? 1u : 0u;
    ShaderNIRFinalize(device->screen, nir, next_srv, samplers_mask, images_mask,
                      image_buffers_mask, msaa_images_mask, num_ubos);
    if (stage == MESA_SHADER_COMPUTE) {
@@ -694,6 +744,13 @@ sgd12_queue_get_shader_cso(struct sgd12_queue *queue, struct sgd12_shader *shade
    nir_shader *cloned = nir_shader_clone(NULL, shader->nir);
    if (!cloned)
       return NULL;
+
+   if (shader->reads_heap) {
+      /* The handles in the heaps belong to this context, not to that of the queue. */
+      AcquireSRWLockExclusive(&queue->device->aux_lock);
+      sgd12_register_shader(queue->device->aux, cloned);
+      ReleaseSRWLockExclusive(&queue->device->aux_lock);
+   }
 
    void *cso = NULL;
    if (shader->stage == MESA_SHADER_COMPUTE) {

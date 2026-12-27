@@ -843,6 +843,20 @@ struct sgd12_active_query
    D3D12DDI_QUERY_TYPE type;
 };
 
+struct sgd12_heap_entry
+{
+   uint64_t address;
+   uint64_t last;
+};
+static_assert(sizeof(struct sgd12_heap_entry) == SHADER_HEAP_ENTRY_SIZE, "layout of the shader's table");
+
+struct sgd12_heap_table
+{
+   struct pipe_resource *buffer;
+   unsigned offset;
+   std::vector<struct sgd12_heap_entry> entries;
+};
+
 struct sgd12_exec_state
 {
    struct sgd12_queue *queue = NULL;
@@ -868,6 +882,8 @@ struct sgd12_exec_state
    bool so_dirty = false;
    bool gfx_dirty = true;
    int rs_multisample = -1;
+   std::vector<struct sgd12_heap_entry> heap_entries;
+   struct sgd12_heap_table heap_tables[MESA_SHADER_COMPUTE + 1] = {};
 };
 
 static enum mesa_prim
@@ -905,7 +921,57 @@ sgd12_predicate_holds(const struct sgd12_pred_cmd *cmd)
    return cmd->op == D3D12DDI_PREDICATION_OP_NOT_EQUAL_ZERO ? value != 0 : value == 0;
 }
 
-static void
+static bool
+sgd12_bind_heap_addresses(struct sgd12_exec_state *st, struct sgd12_shader *shader,
+                          const struct sgd12_root_arg_state &args,
+                          const struct sgd12_root_signature *rs)
+{
+   struct sgd12_device *device = st->queue->device;
+   struct pipe_context *pipe = st->queue->pipe;
+   struct sgd12_heap_table *table = &st->heap_tables[shader->stage];
+   std::vector<struct sgd12_heap_entry> &entries = st->heap_entries;
+   struct pipe_constant_buffer cb = {};
+
+   entries.clear();
+   entries.push_back({ (uint64_t)(uintptr_t)device->null_image, (uint64_t)(uintptr_t)device->null_sampler });
+   for (const struct sgd12_binding &b : shader->bindings) {
+      struct sgd12_heap_entry e = { (uint64_t)(uintptr_t)&device->null_descriptor, 0 };
+
+      if (b.kind != SGD12_BIND_SRV && b.kind != SGD12_BIND_SAMPLER) {
+      } else if (b.source == SGD12_SOURCE_TABLE && b.root_index < SGD12_MAX_ROOT_PARAMS && args.values[b.root_index]) {
+         const uint64_t address = args.values[b.root_index] + (uint64_t)b.table_offset * SGD12_DESCRIPTOR_SIZE;
+         const uint64_t count = MIN2(sgd12_descriptors_left(device, address), (uint64_t)MAX2(b.count, 1u));
+
+         if (count)
+            e = { address, count - 1u };
+      } else if (b.source == SGD12_SOURCE_STATIC_SAMPLER && rs && b.root_index < rs->static_samplers.size() &&
+                 rs->static_samplers[b.root_index].sampler) {
+         e.address = (uint64_t)(uintptr_t)&rs->static_samplers[b.root_index].sampler->descriptor;
+      }
+      entries.push_back(e);
+   }
+
+   const unsigned bytes = (unsigned)(entries.size() * sizeof(entries[0]));
+   if (!table->buffer || table->entries.size() != entries.size() ||
+       memcmp(table->entries.data(), entries.data(), bytes)) {
+      void *ptr = NULL;
+
+      u_upload_alloc_ref(st->queue->upload, 0, bytes, 16, &table->offset, &table->buffer, &ptr);
+      if (!ptr) {
+         pipe_resource_reference(&table->buffer, NULL);
+         return false;
+      }
+      memcpy(ptr, entries.data(), bytes);
+      table->entries = entries;
+   }
+   cb.buffer = table->buffer;
+   cb.buffer_offset = table->offset;
+   cb.buffer_size = bytes;
+   pipe->set_constant_buffer(pipe, shader->stage, 0, &cb);
+   return true;
+}
+
+static bool
 sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *shader,
                            const struct sgd12_root_arg_state &args,
                            const struct sgd12_root_signature *rs)
@@ -915,14 +981,22 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
    const mesa_shader_stage stage = shader->stage;
 
    struct pipe_sampler_view *srvs[SGD12_MAX_SRVS] = {};
+   struct pipe_sampler_view *held_srvs[SGD12_MAX_SRVS];
+   unsigned num_held_srvs = 0;
+   const struct sgd12_descriptor *srv_descriptors[SGD12_MAX_SRVS] = {};
    unsigned num_srvs = 0;
    void *samplers[SGD12_MAX_SAMPLERS] = {};
    unsigned num_samplers = 0;
    struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES] = {};
    unsigned num_images = 0;
 
+   if (shader->reads_heap && !sgd12_bind_heap_addresses(st, shader, args, rs))
+      return false;
+
    for (const struct sgd12_binding &b : shader->bindings) {
-      for (unsigned k = 0; k < b.count; ++k) {
+      if (b.in_memory)
+         continue;
+      for (unsigned k = 0; k < b.slot_count; ++k) {
          const unsigned slot = b.slot + k;
          switch (b.kind) {
          case SGD12_BIND_CBV: {
@@ -974,7 +1048,7 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
             break;
          }
          case SGD12_BIND_SRV: {
-            if (slot >= SGD12_MAX_SRVS)
+            if (slot >= SGD12_MAX_SRVS || !(b.elements[k / 64u] >> (k % 64u) & 1u))
                break;
             struct pipe_sampler_view *sv = NULL;
             if (b.source == SGD12_SOURCE_ROOT_DESCRIPTOR && b.root_index < SGD12_MAX_ROOT_PARAMS) {
@@ -987,8 +1061,8 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
                const struct sgd12_descriptor *d =
                   sgd12_descriptor_from((SIZE_T)(args.values[b.root_index] +
                                                  (uint64_t)(b.table_offset + k) * SGD12_DESCRIPTOR_SIZE));
-               if (d && d->type == SGD12_DESC_VIEW && d->view)
-                  sv = d->view->sampler_view;
+               if (d && d->type == SGD12_DESC_SRV && d->view)
+                  srv_descriptors[slot] = d;
             }
             srvs[slot] = sv;
             num_srvs = MAX2(num_srvs, slot + 1u);
@@ -1054,10 +1128,23 @@ sgd12_bind_stage_resources(struct sgd12_exec_state *st, struct sgd12_shader *sha
       }
    }
 
+   AcquireSRWLockShared(&device->srv_lock);
+   for (unsigned i = 0; i < num_srvs; ++i) {
+      const struct sgd12_descriptor *d = srv_descriptors[i];
+      if (d && d->view->serial == d->view_serial && d->view->sampler_view) {
+         held_srvs[num_held_srvs] = NULL;
+         pipe_sampler_view_reference(&held_srvs[num_held_srvs++], d->view->sampler_view);
+         srvs[i] = d->view->sampler_view;
+      }
+   }
+   ReleaseSRWLockShared(&device->srv_lock);
    pipe->set_sampler_views(pipe, stage, 0, num_srvs, 0, num_srvs ? srvs : NULL);
+   for (unsigned i = 0; i < num_held_srvs; ++i)
+      pipe_sampler_view_reference(&held_srvs[i], NULL);
    pipe->bind_sampler_states(pipe, stage, 0, num_samplers, num_samplers ? samplers : NULL);
    if (pipe->set_shader_images)
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, num_images ? images : NULL);
+   return true;
 }
 
 static void
@@ -1214,7 +1301,7 @@ sgd12_update_framebuffer(struct sgd12_exec_state *st)
    pipe->set_framebuffer_state(pipe, &fb);
 }
 
-static void
+static bool
 sgd12_prepare_graphics(struct sgd12_exec_state *st)
 {
    struct pipe_context *pipe = st->queue->pipe;
@@ -1223,7 +1310,7 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
    struct sgd12_pipeline_state *pso = st->gfx_pso;
 
    if (!pso)
-      return;
+      return false;
 
    sgd12_update_framebuffer(st);
 
@@ -1352,9 +1439,10 @@ sgd12_prepare_graphics(struct sgd12_exec_state *st)
       MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL,
    };
    for (mesa_shader_stage stage : gfx_stages) {
-      if (pso->shaders[stage])
-         sgd12_bind_stage_resources(st, pso->shaders[stage], st->root[0], rs);
+      if (pso->shaders[stage] && !sgd12_bind_stage_resources(st, pso->shaders[stage], st->root[0], rs))
+         return false;
    }
+   return true;
 }
 
 static void
@@ -1364,7 +1452,8 @@ sgd12_do_draw(struct sgd12_exec_state *st, bool indexed, uint32_t count, uint32_
    if (!count || !instances || !st->gfx_pso || st->predicated_out)
       return;
 
-   sgd12_prepare_graphics(st);
+   if (!sgd12_prepare_graphics(st))
+      return;
    struct pipe_context *pipe = st->queue->pipe;
    unsigned patch_verts = 0;
    struct pipe_draw_info info = {};
@@ -1421,7 +1510,8 @@ sgd12_do_dispatch(struct sgd12_exec_state *st, uint32_t x, uint32_t y, uint32_t 
 
    pipe->bind_compute_state(pipe, cso);
    const struct sgd12_root_signature *rs = st->root[1].sig ? st->root[1].sig : st->cs_pso->root_signature;
-   sgd12_bind_stage_resources(st, cs, st->root[1], rs);
+   if (!sgd12_bind_stage_resources(st, cs, st->root[1], rs))
+      return;
 
    struct pipe_grid_info grid = {};
    grid.block[0] = MAX2(cs->block[0], 1u);
@@ -2320,6 +2410,8 @@ sgd12_execute_buffer(struct sgd12_queue *queue, const uint8_t *data, size_t size
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i)
       pipe_resource_reference(&st.fb.cbufs[i].texture, NULL);
    pipe_resource_reference(&st.fb.zsbuf.texture, NULL);
+   for (struct sgd12_heap_table &table : st.heap_tables)
+      pipe_resource_reference(&table.buffer, NULL);
    struct pipe_framebuffer_state empty_fb = {};
    queue->pipe->set_framebuffer_state(queue->pipe, &empty_fb);
    queue->pipe->set_vertex_buffers(queue->pipe, 0, NULL);

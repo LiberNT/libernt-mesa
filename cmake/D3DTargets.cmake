@@ -232,6 +232,7 @@ if(MESA_LIBERNT_SOURCE_DIR)
         "${PROJECT_BINARY_DIR}/src/gallium/winsys"
         "${PROJECT_SOURCE_DIR}/src/gallium/winsys"
         "${MESA_LIBERNT_SOURCE_DIR}/sdk/lib/3rdparty/vkd3d/include"
+        "${MESA_LLVM_ROOT}/include"
         "${MESA_LIBERNT_INCLUDE_DIR}")
     target_compile_definitions(softgpud3d12 PRIVATE HAVE_VKD3D_SHADER=1 GALLIUM_LLVMPIPE)
     target_compile_options(softgpud3d12 PRIVATE
