@@ -228,6 +228,9 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
                       D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
                       D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS;
       }
+      if (d3d10_get_pipeline_support_caps() &
+          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1))
+         caps->Caps |= D3D11DDICAPS_SHADER_ROVS;
    } else if (pData->Type == D3D11DDICAPS_THREADING) {
       if (pData->DataSize < sizeof(D3D11DDI_THREADING_CAPS))
          return E_INVALIDARG;
