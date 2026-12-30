@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 class SoftgpuSDK(unittest.TestCase):
-    def check_target(self, arch, settings, expected):
+    def check_target(self, arch, settings, expected, roots=":"):
         with tempfile.TemporaryDirectory() as directory:
             sdk = Path(directory)
             libs = sdk / "submodules/softgpu-sdk"
@@ -20,13 +20,18 @@ class SoftgpuSDK(unittest.TestCase):
             (sdk / "CMakeCache.txt").write_text(f"ARCH:STRING={arch}\n{settings}\n")
             check = sdk / "check.cmake"
             check.write_text('include("${profile}")\n'
-                             'message("${MESA_ARCH}:${REACTOS_SDK_ARCH}:${REACTOS_SDK_TRIPLE}:'
-                             '${REACTOS_SDK_ARCH_FLAGS}")\n')
+                             'foreach(p LIBERNT REACTOS)\n'
+                             'message("${p}:${MESA_ARCH}:${${p}_SDK_ARCH}:${${p}_SDK_TRIPLE}:'
+                             '${${p}_SDK_ARCH_FLAGS}")\n'
+                             'message("${p}:${${p}_CLANG_LLVM_MINGW_ROOT}:${${p}_SDK_CXX_RUNTIME}")\n'
+                             'endforeach()\n')
             profile = Path(__file__).with_name("softgpu-sdk.cmake").resolve()
             result = subprocess.run(["cmake", f"-DLIBERNT_BUILD_DIR={sdk}", f"-Dprofile={profile}",
                                      "-P", check], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(expected, result.stderr.splitlines())
+            for prefix in ("LIBERNT", "REACTOS"):
+                self.assertIn(f"{prefix}:{expected}", result.stderr.splitlines())
+                self.assertIn(f"{prefix}:{roots}", result.stderr.splitlines())
 
     def test_arm64(self):
         self.check_target("arm64", "ARM64EC_RUNTIME:BOOL=OFF", "arm64:aarch64:aarch64-w64-mingw32:")
@@ -34,6 +39,16 @@ class SoftgpuSDK(unittest.TestCase):
 
     def test_arm(self):
         self.check_target("arm", "OARCH:STRING=armv7-a", "arm:arm:armv7-w64-mingw32:")
+
+    def test_i386(self):
+        self.check_target("i386", "OARCH:STRING=pentium4", "i386:i386:i686-w64-mingw32:-mlong-double-64")
+
+    def test_toolchain_names(self):
+        for prefix in ("LIBERNT", "REACTOS"):
+            with self.subTest(prefix=prefix):
+                self.check_target("amd64", f"{prefix}_CLANG_LLVM_MINGW_ROOT:PATH=/llvm\n"
+                                  f"{prefix}_LIBCXX_ROOT:PATH=/runtime",
+                                  "amd64:x86_64:x86_64-w64-mingw32:-mlong-double-64", "/llvm:/runtime")
 
     def test_riscv64(self):
         for isa in ("rv64gc", "rva22u64"):
