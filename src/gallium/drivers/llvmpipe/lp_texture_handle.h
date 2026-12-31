@@ -32,24 +32,15 @@
 #include "gallivm/lp_bld_sample.h"
 #include "gallivm/lp_bld_jit_sample.h"
 
-struct lp_function_cache {
-   p_atomic_uint64_t latest_cache;
-   struct util_dynarray trash_caches;
-};
-
-enum lp_function_cache_type {
-   LP_FUNCTION_CACHE_SAMPLE,
-   LP_FUNCTION_CACHE_FETCH,
-   LP_FUNCTION_CACHE_SIZE,
-   LP_FUNCTION_CACHE_COUNT,
-};
-
 struct lp_sampler_matrix {
    struct lp_texture_functions **textures;
    struct lp_static_sampler_state *samplers;
 
    uint32_t texture_count;
    uint32_t sampler_count;
+   uint32_t sampler_capacity;
+
+   bool sized_descriptors;
 
    BITSET_DECLARE(sample_keys, LP_SAMPLE_KEY_COUNT);
    BITSET_DECLARE(image_ops, LP_TOTAL_IMAGE_OP_COUNT);
@@ -61,7 +52,6 @@ struct lp_sampler_matrix {
    void *compile_fetch_function;
    void *jit_size_functions[2];
    void *compile_size_function;
-   struct lp_function_cache caches[LP_FUNCTION_CACHE_COUNT];
 
    simple_mtx_t lock;
 
@@ -71,14 +61,18 @@ struct lp_sampler_matrix {
    lp_context_ref context;
 
    struct util_dynarray gallivms;
+
+   /* Replaced function arrays, which running shaders may still read. */
+   struct util_dynarray trash_arrays;
 };
 
 void llvmpipe_init_sampler_matrix(struct llvmpipe_context *ctx);
 
 void llvmpipe_sampler_matrix_destroy(struct llvmpipe_context *ctx);
 
-void llvmpipe_register_shader(struct pipe_context *ctx, const struct pipe_shader_state *shader);
+struct lp_texture_functions *
+llvmpipe_get_texture_functions(struct llvmpipe_context *ctx, const struct pipe_sampler_view *view);
 
-void llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx, struct pipe_fence_handle **fence);
+void llvmpipe_register_shader(struct pipe_context *ctx, const struct pipe_shader_state *shader);
 
 #endif /* LP_SAMPLER_MATRIX */

@@ -95,6 +95,7 @@ struct gallivm_state
 
    LLVMValueRef texture_descriptor;
    struct lp_jit_texture *texture_dynamic_state;
+   LLVMValueRef texture_state;
    LLVMValueRef sampler_descriptor;
 };
 

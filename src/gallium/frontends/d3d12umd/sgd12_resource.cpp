@@ -428,15 +428,32 @@ sgd12_free_heap(struct sgd12_device *device, struct sgd12_heap *heap)
    heap->owned = false;
 }
 
+/* Descriptors name an SRV for as long as they like, so its memory is reused but not freed. */
+static void
+sgd12_release_srv(struct sgd12_device *device, struct sgd12_view *view)
+{
+   struct pipe_sampler_view *sampler_view = view->sampler_view;
+
+   if (view->handle)
+      sgd12_copy_image_handle(view->handle, device->null_image);
+   AcquireSRWLockExclusive(&device->srv_lock);
+   view->sampler_view = NULL;
+   view->serial++;
+   view->next = device->free_srvs;
+   device->free_srvs = view;
+   ReleaseSRWLockExclusive(&device->srv_lock);
+   pipe_sampler_view_reference(&sampler_view, NULL);
+}
+
 static void
 sgd12_destroy_views(struct sgd12_device *device, struct sgd12_resource *resource)
 {
-   (void)device;
    for (struct sgd12_view *view = resource->views, *next; view; view = next) {
       next = view->next;
-      if (view->sampler_view)
-         pipe_sampler_view_reference(&view->sampler_view, NULL);
-      FREE(view);
+      if (view->kind == SGD12_VIEW_SRV)
+         sgd12_release_srv(device, view);
+      else
+         FREE(view);
    }
    resource->views = NULL;
 }
@@ -722,7 +739,6 @@ static HRESULT APIENTRY
 sgd12_create_descriptor_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 *args,
                              D3D12DDI_HDESCRIPTORHEAP heap_handle)
 {
-   (void)handle;
    if (!args)
       return E_INVALIDARG;
    struct sgd12_descriptor_heap *heap = new (heap_handle.pDrvPrivate) sgd12_descriptor_heap();
@@ -731,17 +747,43 @@ sgd12_create_descriptor_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_D
    /* An empty heap still has a heap start of its own. */
    heap->memory = static_cast<uint8_t *>(VirtualAlloc(NULL, (SIZE_T)MAX2(args->NumDescriptors, 1u) * SGD12_DESCRIPTOR_SIZE,
                                                       MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-   return heap->memory ? S_OK : E_OUTOFMEMORY;
+   if (!heap->memory)
+      return E_OUTOFMEMORY;
+
+   struct sgd12_device *device = sgd12_device_from(handle);
+   const uint64_t start = (uint64_t)(uintptr_t)heap->memory;
+   AcquireSRWLockExclusive(&device->heap_lock);
+   device->heaps[start] = start + (uint64_t)heap->count * SGD12_DESCRIPTOR_SIZE;
+   ReleaseSRWLockExclusive(&device->heap_lock);
+   return S_OK;
 }
 
 static VOID APIENTRY
 sgd12_destroy_descriptor_heap(D3D12DDI_HDEVICE handle, D3D12DDI_HDESCRIPTORHEAP heap_handle)
 {
-   (void)handle;
    struct sgd12_descriptor_heap *heap = static_cast<struct sgd12_descriptor_heap *>(heap_handle.pDrvPrivate);
-   if (heap->memory)
+   if (heap->memory) {
+      struct sgd12_device *device = sgd12_device_from(handle);
+
+      AcquireSRWLockExclusive(&device->heap_lock);
+      device->heaps.erase((uint64_t)(uintptr_t)heap->memory);
+      ReleaseSRWLockExclusive(&device->heap_lock);
       VirtualFree(heap->memory, 0, MEM_RELEASE);
+   }
    heap->~sgd12_descriptor_heap();
+}
+
+uint64_t
+sgd12_descriptors_left(struct sgd12_device *device, uint64_t address)
+{
+   uint64_t left = 0;
+
+   AcquireSRWLockShared(&device->heap_lock);
+   auto it = device->heaps.upper_bound(address);
+   if (it != device->heaps.begin() && (--it)->second > address)
+      left = (it->second - address) / SGD12_DESCRIPTOR_SIZE;
+   ReleaseSRWLockShared(&device->heap_lock);
+   return left;
 }
 
 static UINT APIENTRY
@@ -845,9 +887,16 @@ sgd12_find_view(struct sgd12_resource *resource, enum sgd12_view_kind kind, cons
 static struct sgd12_view *
 sgd12_new_view(struct sgd12_resource *resource, enum sgd12_view_kind kind, const void *key, unsigned key_size)
 {
-   struct sgd12_view *view = CALLOC_STRUCT(sgd12_view);
+   struct sgd12_device *device = resource->device;
+   struct sgd12_view *view = NULL;
 
-   if (!view)
+   if (kind == SGD12_VIEW_SRV) {
+      AcquireSRWLockExclusive(&device->srv_lock);
+      if ((view = device->free_srvs))
+         device->free_srvs = view->next;
+      ReleaseSRWLockExclusive(&device->srv_lock);
+   }
+   if (!view && !(view = CALLOC_STRUCT(sgd12_view)))
       return NULL;
    view->kind = kind;
    view->resource = resource;
@@ -864,12 +913,16 @@ sgd12_publish_view(struct sgd12_resource *resource, struct sgd12_view *view)
 }
 
 static void
-sgd12_write_view(SIZE_T dest, struct sgd12_view *view)
+sgd12_write_view(SIZE_T dest, struct sgd12_view *view, enum sgd12_descriptor_type type = SGD12_DESC_VIEW)
 {
    struct sgd12_descriptor *descriptor = sgd12_descriptor_from(dest);
    memset(descriptor, 0, sizeof(*descriptor));
-   descriptor->type = SGD12_DESC_VIEW;
+   descriptor->type = type;
    descriptor->view = view;
+   if (view) {
+      descriptor->view_serial = view->serial;
+      descriptor->handle = (uint64_t)(uintptr_t)view->handle;
+   }
 }
 
 static struct pipe_sampler_view *
@@ -897,7 +950,7 @@ sgd12_buffer_sampler_view(struct sgd12_device *device, struct sgd12_resource *re
       templ.u.buf.offset = (unsigned)offset;
       templ.u.buf.size = (unsigned)size;
       if (!(view->sampler_view = sgd12_create_sampler_view(device, resource->pipe, &templ))) {
-         FREE(view);
+         sgd12_release_srv(device, view);
          view = NULL;
       } else {
          sgd12_publish_view(resource, view);
@@ -916,7 +969,7 @@ sgd12_create_srv(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_RESOUR
    struct sgd12_view *view;
 
    if (!resource) {
-      sgd12_write_view(dest.ptr, NULL);
+      sgd12_write_view(dest.ptr, NULL, SGD12_DESC_SRV);
       return;
    }
 
@@ -977,15 +1030,24 @@ sgd12_create_srv(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_RESOUR
       default:
          break;
       }
-      if (!(view->sampler_view = sgd12_create_sampler_view(device, texture, &templ))) {
-         FREE(view);
+      if (!view->handle)
+         view->handle = sgd12_create_image_handle();
+      if (view->handle) {
+         AcquireSRWLockExclusive(&device->aux_lock);
+         view->sampler_view = device->aux->create_sampler_view(device->aux, texture, &templ);
+         if (view->sampler_view)
+            sgd12_set_image_handle(device->aux, view->handle, view->sampler_view);
+         ReleaseSRWLockExclusive(&device->aux_lock);
+      }
+      if (!view->sampler_view) {
+         sgd12_release_srv(device, view);
          view = NULL;
       } else {
          sgd12_publish_view(resource, view);
       }
    }
    ReleaseSRWLockExclusive(&resource->view_lock);
-   sgd12_write_view(dest.ptr, view);
+   sgd12_write_view(dest.ptr, view, SGD12_DESC_SRV);
 }
 
 static VOID APIENTRY
@@ -1215,7 +1277,11 @@ sgd12_intern_sampler(struct sgd12_device *device, const struct pipe_sampler_stat
       found->state = *state;
       AcquireSRWLockExclusive(&device->aux_lock);
       found->cso = device->aux->create_sampler_state(device->aux, state);
+      found->handle = sgd12_create_sampler_handle(device->aux, state);
       ReleaseSRWLockExclusive(&device->aux_lock);
+      found->descriptor.type = SGD12_DESC_SAMPLER;
+      found->descriptor.sampler = found;
+      found->descriptor.handle = (uint64_t)(uintptr_t)found->handle;
       device->samplers.push_back(found);
    }
    ReleaseSRWLockExclusive(&device->sampler_lock);
@@ -1232,9 +1298,10 @@ sgd12_create_sampler(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SAMPLER_0
 
    sgd12_sampler_state(args->pSamplerDesc, (args->pSamplerDesc->Flags & D3D12DDI_SAMPLER_FLAG_UINT_BORDER_COLOR) != 0,
                        &state);
+   struct sgd12_sampler *sampler = sgd12_intern_sampler(device, &state);
    memset(descriptor, 0, sizeof(*descriptor));
-   descriptor->type = SGD12_DESC_SAMPLER;
-   descriptor->sampler = sgd12_intern_sampler(device, &state);
+   if (sampler)
+      *descriptor = sampler->descriptor;
 }
 
 void

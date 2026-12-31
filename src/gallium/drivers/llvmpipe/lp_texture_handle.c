@@ -38,17 +38,44 @@
 #include "util/mesa-blake3.h"
 
 static const char *image_function_base_hash = "8ca89d7a4ab5830be6a1ba1140844081235b01164a8fce8316ca6a2f81f1a899";
-static const char *sample_function_base_hash = "0789b032c4a1ddba086e07496fe2a992b1ee08f78c0884a2923564b1ed52b9cc";
+static const char *sample_function_base_hash = "1789b032c4a1ddba086e07496fe2a992b1ee08f78c0884a2923564b1ed52b9cc";
 static const char *size_function_base_hash = "6d249ab9c1106c68b87ec9fdb5ade28368171d27f221c687f32ae1544231d2fe";
 static const char *jit_sample_function_base_hash = "21de75bb5dbcfea1f90d03b8b688f19bdb0d96f95681cbe8b26853e1723846e4";
 static const char *jit_fetch_function_base_hash = "8cc6d433304c6e2f24581f47121678bbe90d170aff4a206ce122d677639254d3";
 static const char *jit_size_function_base_hash = "ecf7edd7cc56cad4a6f0a4622bce3794b7ea2883273a5482727ab62549400155";
 
-static void
+static struct lp_texture_functions *
 llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle_state *state, bool sampled);
 
 static void
 llvmpipe_register_sampler(struct llvmpipe_context *ctx, struct lp_static_sampler_state *state);
+
+struct lp_texture_functions *
+llvmpipe_get_texture_functions(struct llvmpipe_context *ctx, const struct pipe_sampler_view *view)
+{
+   struct lp_texture_handle_state state;
+   memset(&state, 0, sizeof(state));
+   lp_sampler_static_texture_state(&state.static_state, view);
+
+   if (ctx->sampler_matrix.sized_descriptors) {
+      state.sized_descriptor = true;
+      if (view->texture && view->texture->target == PIPE_BUFFER) {
+         state.static_state.pot_width = false;
+         state.static_state.level_zero_only = true;
+      }
+   } else {
+      if (view->texture)
+         lp_jit_texture_from_pipe(&state.dynamic_state, view);
+      else
+         assert(view->format == PIPE_FORMAT_NONE);
+
+      state.dynamic_state.base = NULL;
+      if (state.static_state.tiled)
+         state.dynamic_state.residency = NULL;
+   }
+
+   return llvmpipe_register_texture(ctx, &state, true);
+}
 
 static uint64_t
 llvmpipe_create_texture_handle(struct pipe_context *pctx, struct pipe_sampler_view *view, const struct pipe_sampler_state *sampler)
@@ -58,31 +85,8 @@ llvmpipe_create_texture_handle(struct pipe_context *pctx, struct pipe_sampler_vi
 
    struct lp_texture_handle *handle = calloc(1, sizeof(struct lp_texture_handle));
 
-   if (view) {
-      struct lp_texture_handle_state state;
-      memset(&state, 0, sizeof(state));
-      lp_sampler_static_texture_state(&state.static_state, view);
-      if (view->texture)
-         lp_jit_texture_from_pipe(&state.dynamic_state, view);
-      else
-         assert(view->format == PIPE_FORMAT_NONE);
-
-      state.dynamic_state.base = NULL;
-      if (state.static_state.tiled)
-         state.dynamic_state.residency = NULL;
-
-      llvmpipe_register_texture(ctx, &state, true);
-
-      bool found = false;
-      for (uint32_t i = 0; i < matrix->texture_count; i++) {
-         if (!memcmp(&matrix->textures[i]->state, &state, sizeof(struct lp_texture_handle_state))) {
-            handle->functions = matrix->textures[i];
-            found = true;
-            break;
-         }
-      }
-      assert(found);
-   }
+   if (view)
+      handle->functions = llvmpipe_get_texture_functions(ctx, view);
 
    if (sampler) {
       struct lp_static_sampler_state state;
@@ -114,7 +118,6 @@ static uint64_t
 llvmpipe_create_image_handle(struct pipe_context *pctx, const struct pipe_image_view *view)
 {
    struct llvmpipe_context *ctx = llvmpipe_context(pctx);
-   struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
 
    struct lp_texture_handle *handle = calloc(1, sizeof(struct lp_texture_handle));
 
@@ -150,17 +153,7 @@ llvmpipe_create_image_handle(struct pipe_context *pctx, const struct pipe_image_
          state.static_state.target = PIPE_TEXTURE_CUBE;
    }
 
-   llvmpipe_register_texture(ctx, &state, false);
-
-   bool found = false;
-   for (uint32_t i = 0; i < matrix->texture_count; i++) {
-      if (!memcmp(&matrix->textures[i]->state, &state, sizeof(struct lp_texture_handle_state))) {
-         handle->functions = matrix->textures[i];
-         found = true;
-         break;
-      }
-   }
-   assert(found);
+   handle->functions = llvmpipe_register_texture(ctx, &state, false);
 
    return (uint64_t)(uintptr_t)handle;
 }
@@ -183,45 +176,6 @@ get_size_function(uint64_t _matrix, uint64_t _texture_functions, uint32_t sample
 static void *
 compile_jit_size_function(struct llvmpipe_context *ctx, bool samples);
 
-struct sample_function_cache_key {
-   struct lp_texture_functions *texture_functions;
-   uint32_t sampler_index;
-   uint32_t sample_key;
-};
-
-DERIVE_HASH_TABLE(sample_function_cache_key)
-
-struct size_function_cache_key {
-   struct lp_texture_functions *texture_functions;
-   uint32_t samples;
-   uint32_t padding;
-};
-
-DERIVE_HASH_TABLE(size_function_cache_key)
-
-static struct hash_table *
-acquire_latest_function_cache(struct lp_function_cache *cache)
-{
-   uint64_t value = p_atomic_read(&cache->latest_cache.value);
-   return (struct hash_table *)(uintptr_t)value;
-}
-
-static void
-replace_function_cache_locked(struct lp_function_cache *cache, struct hash_table *new_cache)
-{
-   uint64_t old_value = p_atomic_xchg(&cache->latest_cache.value, (uint64_t)(uintptr_t)new_cache);
-   /* Like RCU pointers, defer cleanup of old values until we know no readers are left. */
-   struct hash_table *old_cache = (struct hash_table *)(uintptr_t)old_value;
-   util_dynarray_append(&cache->trash_caches, old_cache);
-}
-
-static void
-lp_function_cache_init(struct lp_function_cache *cache, struct hash_table *initial_cache)
-{
-   p_atomic_set(&cache->latest_cache.value, (uint64_t)(uintptr_t)initial_cache);
-   cache->trash_caches = UTIL_DYNARRAY_INIT;
-}
-
 void
 llvmpipe_init_sampler_matrix(struct llvmpipe_context *ctx)
 {
@@ -233,6 +187,7 @@ llvmpipe_init_sampler_matrix(struct llvmpipe_context *ctx)
    struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
 
    matrix->gallivms = UTIL_DYNARRAY_INIT;
+   matrix->trash_arrays = UTIL_DYNARRAY_INIT;
 
    matrix->ctx = ctx;
 
@@ -240,9 +195,8 @@ llvmpipe_init_sampler_matrix(struct llvmpipe_context *ctx)
    matrix->compile_fetch_function = get_fetch_function;
    matrix->compile_size_function = get_size_function;
 
-   lp_function_cache_init(&matrix->caches[LP_FUNCTION_CACHE_SAMPLE], sample_function_cache_key_table_create(NULL));
-   lp_function_cache_init(&matrix->caches[LP_FUNCTION_CACHE_FETCH], sample_function_cache_key_table_create(NULL));
-   lp_function_cache_init(&matrix->caches[LP_FUNCTION_CACHE_SIZE], size_function_cache_key_table_create(NULL));
+   matrix->sampler_capacity = 16;
+   matrix->samplers = calloc(matrix->sampler_capacity, sizeof(struct lp_static_sampler_state));
 
    simple_mtx_init(&matrix->lock, mtx_plain);
 
@@ -257,25 +211,23 @@ llvmpipe_sampler_matrix_destroy(struct llvmpipe_context *ctx)
 
    simple_mtx_destroy(&matrix->lock);
 
-   for (uint32_t i = 0; i < ARRAY_SIZE(matrix->caches); i++) {
-      _mesa_hash_table_destroy(acquire_latest_function_cache(&matrix->caches[i]), NULL);
-      util_dynarray_foreach (&matrix->caches[i].trash_caches, struct hash_table *, trash)
-         _mesa_hash_table_destroy(*trash, NULL);
-      util_dynarray_fini(&matrix->caches[i].trash_caches);
-   }
-
    free(matrix->samplers);
+
+   util_dynarray_foreach (&matrix->trash_arrays, void *, trash)
+      free(*trash);
+   util_dynarray_fini(&matrix->trash_arrays);
 
    for (uint32_t texture_index = 0; texture_index < matrix->texture_count; texture_index++) {
       struct lp_texture_functions *texture = matrix->textures[texture_index];
 
-      uint32_t sampler_count = texture->sampler_count;
-      if (texture->state.static_state.format == PIPE_FORMAT_NONE)
-         sampler_count = MIN2(sampler_count, 1);
+      if (texture->sample_functions) {
+         const bool null_texture = texture->state.static_state.format == PIPE_FORMAT_NONE;
+         const uint32_t table_count = null_texture ? 1 : matrix->sampler_count;
 
-      for (uint32_t sampler_index = 0; sampler_index < sampler_count; sampler_index++) {
-         if (texture->sample_functions[sampler_index] != matrix->jit_sample_functions)
-            free(texture->sample_functions[sampler_index]);
+         for (uint32_t sampler_index = 0; sampler_index < table_count; sampler_index++) {
+            if (texture->sample_functions[sampler_index] != matrix->jit_sample_functions)
+               free(texture->sample_functions[sampler_index]);
+         }
       }
       free(texture->sample_functions);
 
@@ -376,6 +328,17 @@ compile_function(struct llvmpipe_context *ctx, struct gallivm_state *gallivm, LL
    util_dynarray_append(&ctx->sampler_matrix.gallivms, gallivm);
 
    return function_ptr;
+}
+
+static void
+set_texture_state(struct gallivm_state *gallivm, struct lp_texture_handle_state *texture)
+{
+   if (texture->sized_descriptor) {
+      LLVMValueRef offset = lp_build_const_int64(gallivm, offsetof(struct lp_sized_image_descriptor, state));
+      gallivm->texture_state = LLVMBuildAdd(gallivm->builder, gallivm->texture_descriptor, offset, "");
+   } else {
+      gallivm->texture_dynamic_state = &texture->dynamic_state;
+   }
 }
 
 static void *
@@ -568,12 +531,13 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
       }
 
       if (util_format_is_pure_integer(texture->static_state.format) &&
+          op_type == LP_SAMPLER_OP_TEXTURE &&
           (sampler->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
            sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ||
            sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR))
          supported = false;
 
-      if (sampler->aniso) {
+      if (sampler->aniso && op_type == LP_SAMPLER_OP_TEXTURE) {
          if (util_format_is_pure_integer(texture->static_state.format))
             supported = false;
       }
@@ -672,7 +636,7 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
    gallivm->builder = LLVMCreateBuilderInContext(gallivm->context);
    LLVMPositionBuilderAtEnd(gallivm->builder, block);
 
-   gallivm->texture_dynamic_state = &texture->dynamic_state;
+   set_texture_state(gallivm, texture);
 
    LLVMValueRef texel_out[5] = { 0 };
    if (supported) {
@@ -769,7 +733,7 @@ compile_size_function(struct llvmpipe_context *ctx, struct lp_texture_handle_sta
    gallivm->builder = LLVMCreateBuilderInContext(gallivm->context);
    LLVMPositionBuilderAtEnd(gallivm->builder, block);
 
-   gallivm->texture_dynamic_state = &texture->dynamic_state;
+   set_texture_state(gallivm, texture);
 
    LLVMValueRef out_sizes[4] = { 0 };
    params.sizes_out = out_sizes;
@@ -789,46 +753,44 @@ compile_size_function(struct llvmpipe_context *ctx, struct lp_texture_handle_sta
    return compile_function(ctx, gallivm, function, "size", needs_caching, cache_key);
 }
 
+static void
+publish_function_locked(struct lp_sampler_matrix *matrix, void ***table, void **default_functions,
+                        uint32_t sample_key, void *function)
+{
+   if (*table == default_functions) {
+      void **functions = calloc(LP_SAMPLE_KEY_COUNT, sizeof(void *));
+      if (!functions)
+         return;
+
+      uint32_t key;
+      BITSET_FOREACH_SET (key, matrix->sample_keys, LP_SAMPLE_KEY_COUNT)
+         functions[key] = default_functions[key];
+      functions[sample_key] = function;
+      p_atomic_set(table, functions);
+   } else {
+      p_atomic_set(&(*table)[sample_key], function);
+   }
+}
+
 static uint64_t
 get_sample_function(uint64_t _matrix, uint64_t _texture_functions, uint64_t _sampler_desc, uint32_t sample_key)
 {
    struct lp_sampler_matrix *matrix = (void *)(uintptr_t)_matrix;
    struct lp_sampler_descriptor *sampler_desc = (void *)(uintptr_t)_sampler_desc;
+   struct lp_texture_functions *texture_functions = (void *)(uintptr_t)_texture_functions;
    uint32_t sampler_index = sampler_desc->sampler_index;
 
-   struct lp_texture_functions *texture_functions = (void *)(uintptr_t)_texture_functions;
-   struct sample_function_cache_key key = {
-      .texture_functions = texture_functions,
-      .sampler_index = sampler_index,
-      .sample_key = sample_key,
-   };
+   simple_mtx_lock(&matrix->lock);
 
-   struct lp_function_cache *cache = &matrix->caches[LP_FUNCTION_CACHE_SAMPLE];
-
-   void *result;
-   {
-      struct hash_entry *entry = _mesa_hash_table_search(acquire_latest_function_cache(cache), &key);
-      result = entry ? entry->data : NULL;
+   void ***table = &texture_functions->sample_functions[sampler_index];
+   void *result = (*table)[sample_key];
+   if (result == matrix->jit_sample_functions[sample_key]) {
+      result = compile_sample_function(matrix->ctx, &texture_functions->state,
+                                       matrix->samplers + sampler_index, sample_key);
+      publish_function_locked(matrix, table, matrix->jit_sample_functions, sample_key, result);
    }
 
-   if (!result) {
-      simple_mtx_lock(&matrix->lock);
-      /* Check once more in case the cache got modified between the first check and acquiring the lock. */
-      struct hash_table *current_cache = acquire_latest_function_cache(cache);
-      struct hash_entry *entry = _mesa_hash_table_search(current_cache, &key);
-      result = entry ? entry->data : NULL;
-      if (!result) {
-         result = compile_sample_function(matrix->ctx, &texture_functions->state, matrix->samplers + sampler_index, sample_key);
-         struct sample_function_cache_key *allocated_key = malloc(sizeof(struct sample_function_cache_key));
-         *allocated_key = key;
-         /* RCU style update: swap in an updated copy of the cache.
-         /  Old caches are kept as trash to be safely deleted later. */
-         struct hash_table *new_cache = _mesa_hash_table_clone(current_cache, NULL);
-         _mesa_hash_table_insert(new_cache, allocated_key, result);
-         replace_function_cache_locked(cache, new_cache);
-      }
-      simple_mtx_unlock(&matrix->lock);
-   }
+   simple_mtx_unlock(&matrix->lock);
 
    return (uint64_t)(uintptr_t)result;
 }
@@ -837,40 +799,19 @@ static uint64_t
 get_fetch_function(uint64_t _matrix, uint64_t _texture_functions, uint32_t sample_key)
 {
    struct lp_sampler_matrix *matrix = (void *)(uintptr_t)_matrix;
-
    struct lp_texture_functions *texture_functions = (void *)(uintptr_t)_texture_functions;
-   struct sample_function_cache_key key = {
-      .texture_functions = texture_functions,
-      .sample_key = sample_key,
-   };
 
-   struct lp_function_cache *cache = &matrix->caches[LP_FUNCTION_CACHE_FETCH];
+   simple_mtx_lock(&matrix->lock);
 
-   void *result;
-   {
-      struct hash_entry *entry = _mesa_hash_table_search(acquire_latest_function_cache(cache), &key);
-      result = entry ? entry->data : NULL;
+   void *result = texture_functions->fetch_functions[sample_key];
+   if (result == matrix->jit_fetch_functions[sample_key]) {
+      struct lp_static_sampler_state dummy_sampler = { 0 };
+      result = compile_sample_function(matrix->ctx, &texture_functions->state, &dummy_sampler, sample_key);
+      publish_function_locked(matrix, &texture_functions->fetch_functions, matrix->jit_fetch_functions,
+                              sample_key, result);
    }
 
-   if (!result) {
-      simple_mtx_lock(&matrix->lock);
-      /* Check once more in case the cache got modified between the first check and acquiring the lock. */
-      struct hash_table *current_cache = acquire_latest_function_cache(cache);
-      struct hash_entry *entry = _mesa_hash_table_search(current_cache, &key);
-      result = entry ? entry->data : NULL;
-      if (!result) {
-         struct lp_static_sampler_state dummy_sampler = { 0 };
-         result = compile_sample_function(matrix->ctx, &texture_functions->state, &dummy_sampler, sample_key);
-         struct sample_function_cache_key *allocated_key = malloc(sizeof(struct sample_function_cache_key));
-         *allocated_key = key;
-         /* RCU style update: swap in an updated copy of the cache.
-         /  Old caches are kept as trash to be safely deleted later. */
-         struct hash_table *new_cache = _mesa_hash_table_clone(current_cache, NULL);
-         _mesa_hash_table_insert(new_cache, allocated_key, result);
-         replace_function_cache_locked(cache, new_cache);
-      }
-      simple_mtx_unlock(&matrix->lock);
-   }
+   simple_mtx_unlock(&matrix->lock);
 
    return (uint64_t)(uintptr_t)result;
 }
@@ -879,39 +820,18 @@ static uint64_t
 get_size_function(uint64_t _matrix, uint64_t _texture_functions, uint32_t samples)
 {
    struct lp_sampler_matrix *matrix = (void *)(uintptr_t)_matrix;
-
    struct lp_texture_functions *texture_functions = (void *)(uintptr_t)_texture_functions;
-   struct size_function_cache_key key = {
-      .texture_functions = texture_functions,
-      .samples = samples,
-   };
+   void **function = samples ? &texture_functions->samples_function : &texture_functions->size_function;
 
-   struct lp_function_cache *cache = &matrix->caches[LP_FUNCTION_CACHE_SIZE];
+   simple_mtx_lock(&matrix->lock);
 
-   void *result;
-   {
-      struct hash_entry *entry = _mesa_hash_table_search(acquire_latest_function_cache(cache), &key);
-      result = entry ? entry->data : NULL;
+   void *result = *function;
+   if (result == matrix->jit_size_functions[samples]) {
+      result = compile_size_function(matrix->ctx, &texture_functions->state, samples);
+      p_atomic_set(function, result);
    }
 
-   if (!result) {
-      simple_mtx_lock(&matrix->lock);
-      /* Check once more in case the cache got modified between the first check and acquiring the lock. */
-      struct hash_table *current_cache = acquire_latest_function_cache(cache);
-      struct hash_entry *entry = _mesa_hash_table_search(current_cache, &key);
-      result = entry ? entry->data : NULL;
-      if (!result) {
-         result = compile_size_function(matrix->ctx, &texture_functions->state, samples);
-         struct size_function_cache_key *allocated_key = malloc(sizeof(struct size_function_cache_key));
-         *allocated_key = key;
-         /* RCU style update: swap in an updated copy of the cache.
-         /  Old caches are kept as trash to be safely deleted later. */
-         struct hash_table *new_cache = _mesa_hash_table_clone(current_cache, NULL);
-         _mesa_hash_table_insert(new_cache, allocated_key, result);
-         replace_function_cache_locked(cache, new_cache);
-      }
-      simple_mtx_unlock(&matrix->lock);
-   }
+   simple_mtx_unlock(&matrix->lock);
 
    return (uint64_t)(uintptr_t)result;
 }
@@ -1328,7 +1248,15 @@ compile_sample_functions(struct llvmpipe_context *ctx, struct lp_texture_handle_
    }
 }
 
-static void
+static bool
+same_texture_state(const struct lp_texture_handle_state *a, const struct lp_texture_handle_state *b)
+{
+   return a->sized_descriptor == b->sized_descriptor &&
+          !memcmp(&a->static_state, &b->static_state, sizeof(a->static_state)) &&
+          (a->sized_descriptor || !memcmp(&a->dynamic_state, &b->dynamic_state, sizeof(a->dynamic_state)));
+}
+
+static struct lp_texture_functions *
 llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle_state *state, bool sampled)
 {
    struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
@@ -1336,12 +1264,12 @@ llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle
    bool packed = true;
    uint32_t dst_index = matrix->texture_count;
    for (uint32_t i = 0; i < matrix->texture_count; i++) {
-      if (memcmp(&matrix->textures[i]->state, state, sizeof(struct lp_texture_handle_state)))
+      if (!same_texture_state(&matrix->textures[i]->state, state))
          continue;
 
       bool has_functions = sampled ? matrix->textures[i]->sampled : matrix->textures[i]->storage;
       if (has_functions)
-         return;
+         return matrix->textures[i];
 
       packed = false;
       dst_index = i;
@@ -1371,19 +1299,16 @@ llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle
    simple_mtx_lock(&matrix->lock);
 
    if (entry->sampled) {
-      entry->sampler_count = matrix->sampler_count;
-      if (matrix->sampler_count && !entry->sample_functions) {
-         entry->sample_functions = calloc(matrix->sampler_count, sizeof(void **));
-
+      if (!entry->sample_functions) {
+         void **functions = matrix->jit_sample_functions;
          if (state->static_state.format == PIPE_FORMAT_NONE) {
-            entry->sample_functions[0] = calloc(LP_SAMPLE_KEY_COUNT, sizeof(void *));
-            compile_sample_functions(ctx, state, NULL, entry->sample_functions[0]);
-            for (uint32_t i = 1; i < matrix->sampler_count; i++)
-               entry->sample_functions[i] = entry->sample_functions[0];
-         } else {
-            for (uint32_t i = 0; i < matrix->sampler_count; i++)
-               entry->sample_functions[i] = matrix->jit_sample_functions;
+            functions = calloc(LP_SAMPLE_KEY_COUNT, sizeof(void *));
+            compile_sample_functions(ctx, state, NULL, functions);
          }
+
+         entry->sample_functions = malloc(matrix->sampler_capacity * sizeof(void **));
+         for (uint32_t i = 0; i < matrix->sampler_capacity; i++)
+            entry->sample_functions[i] = functions;
       }
 
       if (!entry->fetch_functions)
@@ -1404,6 +1329,8 @@ llvmpipe_register_texture(struct llvmpipe_context *ctx, struct lp_texture_handle
    }
 
    simple_mtx_unlock(&matrix->lock);
+
+   return entry;
 }
 
 static void
@@ -1414,33 +1341,33 @@ llvmpipe_register_sampler(struct llvmpipe_context *ctx, struct lp_static_sampler
       if (!memcmp(matrix->samplers + i, state, sizeof(struct lp_static_sampler_state)))
          return;
 
-   matrix->sampler_count++;
-   matrix->samplers = realloc(matrix->samplers, matrix->sampler_count * sizeof(struct lp_static_sampler_state));
-
-   matrix->samplers[matrix->sampler_count - 1] = *state;
-
    simple_mtx_lock(&matrix->lock);
 
-   for (uint32_t i = 0; i < matrix->texture_count; i++) {
-      struct lp_texture_functions *texture = matrix->textures[i];
-      if (!texture->sampled)
-         continue;
+   if (matrix->sampler_count == matrix->sampler_capacity) {
+      const uint32_t capacity = matrix->sampler_capacity * 2;
 
-      texture->sampler_count = matrix->sampler_count;
-      texture->sample_functions = realloc(texture->sample_functions, matrix->sampler_count * sizeof(void **));
+      matrix->samplers = realloc(matrix->samplers, capacity * sizeof(struct lp_static_sampler_state));
 
-      if (texture->state.static_state.format == PIPE_FORMAT_NONE)  {
-         if (matrix->sampler_count == 1) {
-            texture->sample_functions[0] = calloc(LP_SAMPLE_KEY_COUNT, sizeof(void *));
-            compile_sample_functions(ctx, &texture->state, NULL, texture->sample_functions[0]);
-         } else {
-            texture->sample_functions[matrix->sampler_count - 1] = texture->sample_functions[0];
-         }
-         continue;
+      for (uint32_t i = 0; i < matrix->texture_count; i++) {
+         struct lp_texture_functions *texture = matrix->textures[i];
+         if (!texture->sampled)
+            continue;
+
+         void ***old_functions = texture->sample_functions;
+         void ***functions = malloc(capacity * sizeof(void **));
+         const bool null_texture = texture->state.static_state.format == PIPE_FORMAT_NONE;
+
+         memcpy(functions, old_functions, matrix->sampler_capacity * sizeof(void **));
+         for (uint32_t j = matrix->sampler_capacity; j < capacity; j++)
+            functions[j] = null_texture ? functions[0] : matrix->jit_sample_functions;
+
+         p_atomic_set(&texture->sample_functions, functions);
+         util_dynarray_append(&matrix->trash_arrays, (void *)old_functions);
       }
-
-      texture->sample_functions[matrix->sampler_count - 1] = matrix->jit_sample_functions;
+      matrix->sampler_capacity = capacity;
    }
+
+   matrix->samplers[matrix->sampler_count++] = *state;
 
    simple_mtx_unlock(&matrix->lock);
 }
@@ -1452,9 +1379,9 @@ register_sample_key(struct llvmpipe_context *ctx, uint32_t sample_key)
    if (BITSET_TEST(matrix->sample_keys, sample_key))
       return;
 
-   BITSET_SET(matrix->sample_keys, sample_key);
-
    simple_mtx_lock(&matrix->lock);
+
+   BITSET_SET(matrix->sample_keys, sample_key);
 
    enum lp_sampler_op_type op_type = (sample_key & LP_SAMPLER_OP_TYPE_MASK) >> LP_SAMPLER_OP_TYPE_SHIFT;
    if (op_type == LP_SAMPLER_OP_FETCH)
@@ -1475,10 +1402,8 @@ register_sample_key(struct llvmpipe_context *ctx, uint32_t sample_key)
       }
 
       if (texture->state.static_state.format == PIPE_FORMAT_NONE) {
-         if (matrix->sampler_count) {
-            struct lp_static_sampler_state dummy_sampler = { 0 };
-            texture->sample_functions[0][sample_key] = compile_sample_function(ctx, &texture->state, &dummy_sampler, sample_key);
-         }
+         struct lp_static_sampler_state dummy_sampler = { 0 };
+         texture->sample_functions[0][sample_key] = compile_sample_function(ctx, &texture->state, &dummy_sampler, sample_key);
          continue;
       }
 
@@ -1535,67 +1460,4 @@ llvmpipe_register_shader(struct pipe_context *ctx, const struct pipe_shader_stat
 {
    if (shader->type == PIPE_SHADER_IR_NIR)
       nir_shader_instructions_pass(shader->ir.nir, register_instr, nir_metadata_all, ctx);
-}
-
-void
-llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx, struct pipe_fence_handle **fence)
-{
-   if (!fence)
-      return;
-
-   struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
-
-   /* If the cache is empty, there is nothing to do. */
-   bool has_cache_entry = false;
-   for (uint32_t i = 0; i < ARRAY_SIZE(matrix->caches); i++) {
-      if (_mesa_hash_table_num_entries(acquire_latest_function_cache(&matrix->caches[i]))) {
-         has_cache_entry = true;
-         break;
-      }
-   }
-   if (!has_cache_entry)
-      return;
-
-   ctx->pipe.screen->fence_finish(ctx->pipe.screen, NULL, *fence, OS_TIMEOUT_INFINITE);
-
-   /* All work is finished, it's safe to move cache entries into the table. */
-   hash_table_foreach_remove(acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_SAMPLE]), entry) {
-      struct sample_function_cache_key *key = (void *)entry->key;
-
-      if (key->texture_functions->sample_functions[key->sampler_index] == matrix->jit_sample_functions) {
-         key->texture_functions->sample_functions[key->sampler_index] = malloc(LP_SAMPLE_KEY_COUNT * sizeof(void *));
-         memcpy(key->texture_functions->sample_functions[key->sampler_index], matrix->jit_sample_functions,
-                LP_SAMPLE_KEY_COUNT * sizeof(void *));
-      }
-
-      key->texture_functions->sample_functions[key->sampler_index][key->sample_key] = entry->data;
-      free(key);
-   }
-
-   hash_table_foreach_remove(acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_FETCH]), entry) {
-      struct sample_function_cache_key *key = (void *)entry->key;
-
-      if (key->texture_functions->fetch_functions == matrix->jit_fetch_functions) {
-         key->texture_functions->fetch_functions = malloc(LP_SAMPLE_KEY_COUNT * sizeof(void *));
-         memcpy(key->texture_functions->fetch_functions, matrix->jit_fetch_functions, LP_SAMPLE_KEY_COUNT * sizeof(void *));
-      }
-
-      key->texture_functions->fetch_functions[key->sample_key] = entry->data;
-      free(key);
-   }
-
-   hash_table_foreach_remove(acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_SIZE]), entry) {
-      struct size_function_cache_key *key = (void *)entry->key;
-      if (key->samples)
-         key->texture_functions->samples_function = entry->data;
-      else
-         key->texture_functions->size_function = entry->data;
-      free(key);
-   }
-
-   for (uint32_t i = 0; i < ARRAY_SIZE(matrix->caches); i++) {
-      util_dynarray_foreach (&matrix->caches[i].trash_caches, struct hash_table *, trash)
-         _mesa_hash_table_destroy(*trash, NULL);
-      util_dynarray_clear(&matrix->caches[i].trash_caches);
-   }
 }

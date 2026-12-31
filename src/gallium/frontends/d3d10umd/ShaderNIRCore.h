@@ -60,6 +60,30 @@ struct shader_signatures
    struct shader_streams streams;
 };
 
+struct shader_heap_binding
+{
+   unsigned set;
+   unsigned binding;
+   unsigned entry;
+   unsigned count;
+   bool in_memory;
+   bool dynamic;
+   uint64_t elements[2];
+};
+
+struct shader_heap_layout
+{
+   struct shader_heap_binding *bindings;
+   unsigned binding_count;
+   unsigned texture_set;
+   unsigned next_slot;
+   unsigned slot_count;
+   unsigned descriptor_size;
+   unsigned handle_offset;
+};
+
+#define SHADER_HEAP_ENTRY_SIZE 16u
+
 void
 ShaderNIRMapOutputs(nir_shader *nir, const struct shader_signatures *signatures,
                     uint8_t slots[D3D10UMD_MAX_STREAMS][D3D10UMD_MAX_STREAM_REGISTERS]);
@@ -72,7 +96,8 @@ ShaderNIRFromSpirv(struct pipe_screen *screen,
                    uint8_t vs_input_driver_loc[PIPE_MAX_ATTRIBS],
                    unsigned *num_vs_inputs,
                    unsigned uav_counter_image_base,
-                   unsigned uav_counter_buffers);
+                   unsigned uav_counter_buffers,
+                   struct shader_heap_layout *heap = NULL);
 
 void
 ShaderNIRSetTessellationModes(nir_shader *nir,

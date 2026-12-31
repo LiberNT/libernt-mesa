@@ -25,6 +25,7 @@
 #include "pipe/p_state.h"
 
 #include "ShaderNIRCore.h"
+#include "sgd12_handles.h"
 
 #define SGD12_DESCRIPTOR_SIZE   64u
 #define SGD12_MAX_ROOT_PARAMS   64u
@@ -69,9 +70,11 @@ struct sgd12_view
 {
    enum sgd12_view_kind kind;
    struct sgd12_resource *resource;
+   uint32_t serial;
    uint8_t key[96];
    unsigned key_size;
    struct pipe_sampler_view *sampler_view;
+   void *handle;
    struct pipe_image_view image;
    struct pipe_surface surface;
    struct sgd12_resource *counter;
@@ -122,25 +125,34 @@ enum sgd12_descriptor_type
 {
    SGD12_DESC_NONE,
    SGD12_DESC_CBV,
+   SGD12_DESC_SRV,
    SGD12_DESC_VIEW,
    SGD12_DESC_SAMPLER,
+};
+
+struct sgd12_sampler;
+
+struct sgd12_descriptor
+{
+   uint32_t type;
+   union {
+      uint32_t cbv_size;
+      uint32_t view_serial;
+   };
+   union {
+      uint64_t cbv_va;
+      struct sgd12_view *view;
+      struct sgd12_sampler *sampler;
+   };
+   uint64_t handle;
 };
 
 struct sgd12_sampler
 {
    struct pipe_sampler_state state;
    void *cso;
-};
-
-struct sgd12_descriptor
-{
-   uint32_t type;
-   uint32_t cbv_size;
-   union {
-      uint64_t cbv_va;
-      struct sgd12_view *view;
-      struct sgd12_sampler *sampler;
-   };
+   void *handle;
+   struct sgd12_descriptor descriptor;
 };
 static_assert(sizeof(struct sgd12_descriptor) <= SGD12_DESCRIPTOR_SIZE, "descriptor size");
 
@@ -178,6 +190,9 @@ struct sgd12_binding
    unsigned table_offset;
    unsigned counter;
    bool buffer;
+   unsigned slot_count;
+   uint64_t elements[2];
+   bool in_memory;
 };
 
 struct sgd12_range
@@ -228,6 +243,7 @@ struct sgd12_shader
    unsigned tess_output_prim;
    unsigned tess_partitioning;
    std::vector<struct sgd12_binding> bindings;
+   bool reads_heap;
    unsigned counter_base;
    uint8_t vs_input_driver_loc[PIPE_MAX_ATTRIBS];
    unsigned num_vs_inputs;
@@ -344,6 +360,13 @@ struct sgd12_device
    struct pipe_screen *screen;
    struct pipe_context *aux;
    SRWLOCK aux_lock;
+   void *null_image;
+   void *null_sampler;
+   struct sgd12_descriptor null_descriptor;
+   SRWLOCK srv_lock;
+   struct sgd12_view *free_srvs;
+   SRWLOCK heap_lock;
+   std::map<uint64_t, uint64_t> heaps;
    SRWLOCK va_lock;
    std::map<uint64_t, struct sgd12_resource *> buffers;
    SRWLOCK sampler_lock;
@@ -369,6 +392,7 @@ void sgd12_fill_resource_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0109 *funcs);
 struct sgd12_resource *sgd12_lookup_buffer(struct sgd12_device *device, uint64_t va, uint64_t *offset);
 struct pipe_sampler_view *sgd12_buffer_sampler_view(struct sgd12_device *device, struct sgd12_resource *resource,
                                                     uint64_t offset, uint64_t size, enum pipe_format format);
+uint64_t sgd12_descriptors_left(struct sgd12_device *device, uint64_t address);
 struct sgd12_sampler *sgd12_intern_sampler(struct sgd12_device *device, const struct pipe_sampler_state *state);
 void sgd12_sampler_state(const D3D12DDI_SAMPLER_DESC_0096 *desc, bool uint_border, struct pipe_sampler_state *state);
 enum pipe_format sgd12_format(DXGI_FORMAT format);
