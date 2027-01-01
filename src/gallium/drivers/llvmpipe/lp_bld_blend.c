@@ -303,11 +303,14 @@ lp_build_blend(struct lp_build_context *bld,
       resh = lp_build_blend_func(&bldw, func, src_termh, dst_termh);
 
       /*
-       * XXX pack2_native is not ok because the values have to be in dst
-       * range. We need native pack though for the correct order on avx2.
-       * Will break on everything not implementing clamping pack intrinsics
-       * (i.e. everything but sse2 and altivec).
+       * pack2_native needs values in the dst range, and only the sse2 and
+       * altivec intrinsics saturate on their own.
        */
+      const long long limit = (1ll << (bld->type.width - 1)) - 1;
+      LLVMValueRef lowest = lp_build_const_int_vec(bld->gallivm, wide_type, -limit);
+      LLVMValueRef highest = lp_build_const_int_vec(bld->gallivm, wide_type, limit);
+      resl = lp_build_clamp(&bldw, resl, lowest, highest);
+      resh = lp_build_clamp(&bldw, resh, lowest, highest);
       return lp_build_pack2_native(bld->gallivm, wide_type, bld->type, resl, resh);
    } else {
       src_term = lp_build_mul(bld, src, src_factor);
