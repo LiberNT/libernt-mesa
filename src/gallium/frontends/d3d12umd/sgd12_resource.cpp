@@ -16,6 +16,11 @@
 
 #include <drivers/directx/softgpu_2d_shared.h>
 
+extern "C" {
+#include "llvmpipe/lp_texture.h"
+}
+
+#define SGD12_RASTER_BLOCK_SIZE 4u
 #define SGD12_SMALL_PLACEMENT_ALIGNMENT (4u * 1024u)
 #define SGD12_PLACEMENT_ALIGNMENT (64u * 1024u)
 #define SGD12_MSAA_PLACEMENT_ALIGNMENT (4u * 1024u * 1024u)
@@ -602,9 +607,11 @@ sgd12_open_heap_and_resource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_OPENHEAP
    if (!sgd12_describe_opened(data, &desc) || !sgd12_resource_template(device->screen, &desc, &templ) ||
        !sgd12_resource_layout(device->screen, &desc, &templ, &size, &chroma_offset) || size > data->ByteSize)
       return E_INVALIDARG;
-   /* FIXME: a shared surface whose pitch differs from the llvmpipe layout cannot be opened in place */
-   if (sgd12_plain_texture(&desc, &templ) &&
-       (!sgd12_texture_layout(device->screen, &templ, &size, &stride) || stride != data->Stride))
+   /* The device that made a plain texture chose the pitch of its rows. */
+   const bool plain = sgd12_plain_texture(&desc, &templ);
+   const uint64_t rows = align64(templ.height0, SGD12_RASTER_BLOCK_SIZE);
+   if (plain && (!sgd12_texture_layout(device->screen, &templ, &size, &stride) || data->Stride < stride ||
+                 data->Stride % util_format_get_blocksize(templ.format) || data->Stride * rows > data->ByteSize))
       return E_INVALIDARG;
 
    lock.hAllocation = args->pOpenAllocationInfo[0].hAllocation;
@@ -631,6 +638,14 @@ sgd12_open_heap_and_resource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_OPENHEAP
       device->kt.pfnUnlockCb(device->rt.handle, &unlock);
       heap->allocation = 0;
       heap->memory = NULL;
+   } else if (plain) {
+      struct llvmpipe_resource *texture = llvmpipe_resource(resource->pipe);
+      assert(!texture->dt);
+      assert(texture->row_stride[0] == stride);
+      assert(texture->img_stride[0] == stride * rows);
+      texture->row_stride[0] = data->Stride;
+      texture->img_stride[0] = data->Stride * rows;
+      resource->size = texture->img_stride[0];
    }
    return hr;
 }
